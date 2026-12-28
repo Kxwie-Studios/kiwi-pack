@@ -3,7 +3,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use pe_lens::{analyze_bytes, AnalyzeOptions};
 
 use crate::compress::{
-    apply_stream_mask, lz4_compress_block_with_level, lz4_decompress_block, section_stream_key,
+    apply_stream_mask, bcj_x64_decode, bcj_x64_encode, lz4_compress_block_with_level,
+    lz4_decompress_block, section_stream_key,
 };
 use crate::pe::{
     align_up_u32, align_up_usize, compute_pe_checksum, read_u32_le, read_u64_le, write_u16_le,
@@ -20,8 +21,9 @@ use crate::stub::build_x64_unpacker_stub;
 use crate::{
     blake3_hex, hex_encode, sha256_hex, shannon_entropy, CompressionLevel, OutputSectionLayout,
     PackInfo, PackOptions, PackReport, PackedSectionRecord, SectionStat, UnpackReport,
-    FLAG_ENCRYPTED, FLAG_HAS_EXT_META, FLAG_KEEP_RESOURCES, FLAG_LZ4_HC, FLAG_OVERLAY_APPENDED,
-    FLAG_STATIC_META, PACK_MAGIC, SEC_FLAG_STORED, SEC_PROT_MASK,
+    FLAG_BCJ_X64, FLAG_ENCRYPTED, FLAG_HAS_EXT_META, FLAG_KEEP_RESOURCES, FLAG_LZ4_HC,
+    FLAG_OVERLAY_APPENDED, FLAG_STATIC_META, PACK_MAGIC, SEC_FLAG_BCJ, SEC_FLAG_STORED,
+    SEC_PROT_MASK,
 };
 
 const PACK_HEADER_SIZE: usize = 144;
@@ -229,7 +231,8 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
     };
 
     let mut sec_stats = Vec::with_capacity(parsed.sections.len());
-    let mut comp_blobs: Vec<(Vec<u8>, u32, u32, bool)> = Vec::with_capacity(parsed.sections.len());
+    let mut comp_blobs: Vec<(Vec<u8>, u32, u32, bool, bool)> = Vec::with_capacity(parsed.sections.len());
+    let mut any_bcj = false;
 
     let orig_hdr_len = (parsed.size_of_headers as usize).min(input.len());
     let mut shadow = vec![0u8; input.len()];
@@ -261,14 +264,30 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
             shadow[raw_start..raw_start + slice.len()].copy_from_slice(slice);
         }
 
-        let (mut payload, stored_raw) = if slice.is_empty() {
-            (Vec::new(), false)
+        let (mut payload, stored_raw, bcj_filtered) = if slice.is_empty() {
+            (Vec::new(), false, false)
         } else {
-            let compressed = lz4_compress_block_with_level(slice, opts.level);
-            if compressed.len() < slice.len() {
-                (compressed, false)
+            let plain_comp = lz4_compress_block_with_level(slice, opts.level);
+            let is_exec = (sec.characteristics & IMAGE_SCN_MEM_EXECUTE) != 0;
+            let (best_comp, used_bcj) = if opts.bcj && is_exec && slice.len() >= 64 {
+                let mut filtered = slice.to_vec();
+                bcj_x64_encode(&mut filtered);
+                let bcj_comp = lz4_compress_block_with_level(&filtered, opts.level);
+                if bcj_comp.len() < plain_comp.len() {
+                    (bcj_comp, true)
+                } else {
+                    (plain_comp, false)
+                }
             } else {
-                (slice.to_vec(), true)
+                (plain_comp, false)
+            };
+            if best_comp.len() < slice.len() {
+                if used_bcj {
+                    any_bcj = true;
+                }
+                (best_comp, false, used_bcj)
+            } else {
+                (slice.to_vec(), true, false)
             }
         };
 
@@ -290,12 +309,13 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
             raw_size: runtime_copy_len as u32,
             compressed_size: payload.len() as u32,
             stored_raw,
+            bcj_filtered,
             ratio_pct: ratio,
             win_protect: sec.to_win_protect(),
             orig_entropy: orig_ent,
             packed_entropy: packed_ent,
         });
-        comp_blobs.push((payload, runtime_copy_len as u32, runtime_vsize, stored_raw));
+        comp_blobs.push((payload, runtime_copy_len as u32, runtime_vsize, stored_raw, bcj_filtered));
     }
 
     let mut orig_hdr_comp = lz4_compress_block_with_level(&input[..orig_hdr_len], opts.level);
@@ -433,7 +453,7 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
         0
     };
 
-    for (idx, (sec, (blob, runtime_copy_len, runtime_vsize, stored_raw))) in
+    for (idx, (sec, (blob, runtime_copy_len, runtime_vsize, stored_raw, bcj_filtered))) in
         parsed.sections.iter().zip(comp_blobs.iter()).enumerate()
     {
         let comp_off = align_up_usize(data_sec.len(), 8);
@@ -447,7 +467,8 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
         };
 
         let prot_field = (sec.to_win_protect() & SEC_PROT_MASK)
-            | if *stored_raw { SEC_FLAG_STORED } else { 0 };
+            | if *stored_raw { SEC_FLAG_STORED } else { 0 }
+            | if *bcj_filtered { SEC_FLAG_BCJ } else { 0 };
         let d_off = sec_table_off + idx * SEC_DESC_SIZE;
         write_u32_le(&mut stub_sec, d_off, sec.virtual_address);
         write_u32_le(&mut stub_sec, d_off + 4, *runtime_copy_len);
@@ -487,6 +508,9 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
     }
     if opts.level == CompressionLevel::Hc {
         flags |= FLAG_LZ4_HC;
+    }
+    if any_bcj {
+        flags |= FLAG_BCJ_X64;
     }
 
     stub_sec[0..8].copy_from_slice(&PACK_MAGIC);
@@ -711,6 +735,7 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
         ratio_pct,
         encrypted: opts.encrypt,
         compression_level: opts.level,
+        bcj_enabled: any_bcj,
         stream_key,
         original_oep_rva: parsed.entry_point_rva,
         stub_entry_rva,
@@ -845,6 +870,7 @@ fn parse_pack_meta(packed: &[u8]) -> Result<(ParsedPe64, ParsedPackMeta), String
             virtual_size: read_u32_le(packed, d + 16)?,
             win_protect: raw_prot & SEC_PROT_MASK,
             stored_raw: (raw_prot & SEC_FLAG_STORED) != 0,
+            bcj_filtered: (raw_prot & SEC_FLAG_BCJ) != 0,
             orig_raw_offset: read_u32_le(packed, d + 24)?,
             orig_raw_size: read_u32_le(packed, d + 28)?,
         });
@@ -883,6 +909,7 @@ pub fn inspect_packed(packed: &[u8]) -> Result<PackInfo, String> {
         flags: meta.flags,
         encrypted: (meta.flags & FLAG_ENCRYPTED) != 0,
         lz4_hc: (meta.flags & FLAG_LZ4_HC) != 0,
+        bcj_enabled: (meta.flags & FLAG_BCJ_X64) != 0,
         resources_preserved: (meta.flags & FLAG_KEEP_RESOURCES) != 0,
         overlay_appended: (meta.flags & FLAG_OVERLAY_APPENDED) != 0,
         section_count: meta.section_count,
@@ -934,7 +961,7 @@ pub fn unpack_pe(packed: &[u8]) -> Result<(Vec<u8>, UnpackReport), String> {
         if encrypted {
             apply_stream_mask(&mut comp, section_stream_key(meta.stream_key, idx as u64));
         }
-        let unpacked = if rec.stored_raw {
+        let mut unpacked = if rec.stored_raw {
             if comp.len() != rec.unpacked_size as usize {
                 return Err(format!("Stored section {idx} length mismatch"));
             }
@@ -942,6 +969,9 @@ pub fn unpack_pe(packed: &[u8]) -> Result<(Vec<u8>, UnpackReport), String> {
         } else {
             lz4_decompress_block(&comp, rec.unpacked_size as usize)?
         };
+        if rec.bcj_filtered {
+            bcj_x64_decode(&mut unpacked);
+        }
         let dst_off = rec.orig_raw_offset as usize;
         if dst_off.saturating_add(unpacked.len()) > restored.len() {
             return Err(format!("Section {idx} exceeds original file size"));
@@ -989,4 +1019,44 @@ pub fn unpack_pe(packed: &[u8]) -> Result<(Vec<u8>, UnpackReport), String> {
 pub fn verify_packed(packed: &[u8]) -> Result<UnpackReport, String> {
     let (_, rep) = unpack_pe(packed)?;
     Ok(rep)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StubDisasmLine {
+    pub rva: String,
+    pub bytes: String,
+    pub text: String,
+}
+
+pub fn disassemble_packed_stub(packed: &[u8], max_insns: usize) -> Result<Vec<StubDisasmLine>, String> {
+    let (pe, meta) = parse_pack_meta(packed)?;
+    let off = pe
+        .rva_to_offset(meta.stub_entry_rva, packed.len())
+        .ok_or("Invalid stub entry RVA")?;
+    let end = off
+        .saturating_add(meta.stub_code_size as usize)
+        .min(packed.len());
+    let base_va = pe.image_base.wrapping_add(u64::from(meta.stub_entry_rva));
+    let lines = pe_lens::disasm::disassemble_entry(
+        &packed[off..end],
+        0,
+        base_va,
+        true,
+        max_insns,
+    )
+    .into_iter()
+    .map(|i| {
+        let rva = i.va.saturating_sub(pe.image_base);
+        StubDisasmLine {
+            rva: format!("0x{rva:08x}"),
+            bytes: i.bytes_hex,
+            text: if i.operands.is_empty() {
+                i.mnemonic
+            } else {
+                format!("{} {}", i.mnemonic, i.operands)
+            },
+        }
+    })
+    .collect();
+    Ok(lines)
 }

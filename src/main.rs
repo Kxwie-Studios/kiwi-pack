@@ -8,18 +8,20 @@ use std::process;
 use kiwi_pack::diff::diff_pe_bytes;
 use kiwi_pack::html_report::render_pack_report_html;
 use kiwi_pack::packer::{inspect_packed, pack_pe, unpack_pe, verify_packed};
+use kiwi_pack::server::run_ui_server;
 use kiwi_pack::{CompressionLevel, PackOptions};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        print_help();
+        cmd_ui(&[]);
         return;
     }
 
     match args[0].as_str() {
         "-h" | "--help" | "help" => print_help(),
         "-V" | "--version" | "version" => println!("kiwi-pack {}", env!("CARGO_PKG_VERSION")),
+        "ui" => cmd_ui(&args[1..]),
         "pack" => cmd_pack(&args[1..]),
         "unpack" => cmd_unpack(&args[1..]),
         "info" => cmd_info(&args[1..]),
@@ -38,7 +40,9 @@ fn print_help() {
         "kiwi-pack {} - Transparent W^X PE32+ executable compressor and static unpacker
 
 USAGE:
-  kiwi-pack pack <in.exe> --out <packed.exe> [--level fast|hc] [--encrypt] [--seed N]
+  kiwi-pack                                  Launch local desktop workbench UI
+  kiwi-pack ui [sample.exe] [--port N] [--browser] [--no-open]
+  kiwi-pack pack <in.exe> --out <packed.exe> [--level fast|hc] [--no-bcj] [--encrypt] [--seed N]
                  [--no-resources] [--no-overlay] [--no-expand] [--force] [--verify]
                  [--report report.html] [--json]
   kiwi-pack unpack <packed.exe> --out <restored.exe> [--json]
@@ -47,6 +51,39 @@ USAGE:
   kiwi-pack diff <orig.exe> <packed.exe> [--json]",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn cmd_ui(args: &[String]) {
+    let mut file: Option<PathBuf> = None;
+    let mut port: u16 = 0;
+    let mut open = true;
+    let mut app_window = true;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--port" => {
+                let raw = require_arg(args, &mut i, "--port");
+                port = raw.parse::<u16>().unwrap_or_else(|_| {
+                    eprintln!("error: invalid --port '{raw}'");
+                    process::exit(2);
+                });
+            }
+            "--browser" => app_window = false,
+            "--no-open" => open = false,
+            other if !other.starts_with('-') && file.is_none() => {
+                file = Some(PathBuf::from(other));
+            }
+            unknown => {
+                eprintln!("error: unknown flag '{unknown}'");
+                process::exit(2);
+            }
+        }
+        i += 1;
+    }
+    if let Err(err) = run_ui_server(port, file.as_deref(), open, app_window) {
+        eprintln!("error starting kiwi-pack UI server: {err}");
+        process::exit(1);
+    }
 }
 
 fn require_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> &'a str {
@@ -71,6 +108,7 @@ fn cmd_pack(args: &[String]) {
     let mut encrypt = false;
     let mut seed: Option<u64> = None;
     let mut level = CompressionLevel::Hc;
+    let mut bcj = true;
     let mut keep_resources = true;
     let mut preserve_overlay = true;
     let mut allow_expansion = true;
@@ -97,6 +135,8 @@ fn cmd_pack(args: &[String]) {
                     }
                 };
             }
+            "--bcj" => bcj = true,
+            "--no-bcj" => bcj = false,
             "--encrypt" => encrypt = true,
             "--seed" => {
                 let raw = require_arg(args, &mut i, "--seed");
@@ -145,6 +185,7 @@ fn cmd_pack(args: &[String]) {
         seed,
         allow_expansion,
         level,
+        bcj,
         keep_resources,
         preserve_overlay,
     };
@@ -185,11 +226,12 @@ fn cmd_pack(args: &[String]) {
                     .join("/");
                 println!("Packed {} -> {}", input.display(), out_path.display());
                 println!(
-                    "Size    : {} -> {} bytes ({:.1}%, level={:?}, encrypt={})",
+                    "Size    : {} -> {} bytes ({:.1}%, level={:?}, bcj={}, encrypt={})",
                     report.original_size,
                     report.packed_size,
                     report.ratio_pct,
                     report.compression_level,
+                    report.bcj_enabled,
                     report.encrypted
                 );
                 println!(
@@ -301,10 +343,11 @@ fn cmd_info(args: &[String]) {
                 );
             } else {
                 println!(
-                    "Magic={} Encrypted={} LZ4HC={} Resources={} Overlay={}B Sections={} Stub={}B",
+                    "Magic={} Encrypted={} LZ4HC={} BCJ={} Resources={} Overlay={}B Sections={} Stub={}B",
                     info.magic,
                     info.encrypted,
                     info.lz4_hc,
+                    info.bcj_enabled,
                     info.resources_preserved,
                     info.overlay_size,
                     info.section_count,

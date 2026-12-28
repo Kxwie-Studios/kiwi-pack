@@ -1,17 +1,94 @@
+use std::io::{Read, Write};
+use std::net::TcpStream;
+
 use kiwi_pack::compress::{
-    apply_stream_mask, lz4_compress_block, lz4_compress_block_with_level, lz4_decompress_block,
-    section_stream_key,
+    apply_stream_mask, bcj_x64_decode, bcj_x64_encode, lz4_compress_block,
+    lz4_compress_block_with_level, lz4_decompress_block, section_stream_key,
 };
 use kiwi_pack::diff::diff_pe_bytes;
 use kiwi_pack::html_report::render_pack_report_html;
-use kiwi_pack::packer::{inspect_packed, pack_pe, unpack_pe, verify_packed};
+use kiwi_pack::packer::{disassemble_packed_stub, inspect_packed, pack_pe, unpack_pe, verify_packed};
 use kiwi_pack::pe::{
     write_u16_le, write_u32_le, write_u64_le, ParsedPe64, DIR_BASERELOC, DIR_RESOURCE,
     IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE, IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY,
     IMAGE_FILE_RELOCS_STRIPPED,
 };
+use kiwi_pack::server::start_background_server;
 use kiwi_pack::stub::build_x64_unpacker_stub;
 use kiwi_pack::{CompressionLevel, PackOptions};
+
+#[test]
+fn bcj_x64_filter_is_bijective_and_improves_call_heavy_compression() {
+    let mut code = Vec::new();
+    let target_off = 0x1000i32;
+    for i in 0..120i32 {
+        let cur = code.len() as i32;
+        code.push(if i % 3 == 0 { 0xE9 } else { 0xE8 });
+        let rel = target_off.wrapping_sub(cur + 5);
+        code.extend_from_slice(&rel.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x89, 0xC7, 0x90]);
+    }
+    let orig = code.clone();
+    let plain_len = lz4_compress_block_with_level(&orig, CompressionLevel::Hc).len();
+    bcj_x64_encode(&mut code);
+    let bcj_len = lz4_compress_block_with_level(&code, CompressionLevel::Hc).len();
+    assert!(
+        bcj_len < plain_len,
+        "BCJ ({bcj_len}) should shrink call-heavy code vs plain LZ4-HC ({plain_len})"
+    );
+    bcj_x64_decode(&mut code);
+    assert_eq!(code, orig);
+
+    let mut prng: Vec<u8> = (0..4096usize)
+        .map(|i| ((i.wrapping_mul(1_103_515_245).wrapping_add(12345)) >> 8) as u8)
+        .collect();
+    let prng_orig = prng.clone();
+    bcj_x64_encode(&mut prng);
+    bcj_x64_decode(&mut prng);
+    assert_eq!(prng, prng_orig);
+}
+
+#[test]
+fn local_ui_server_enforces_loopback_host_csp_and_csrf() {
+    let srv = start_background_server(0, None).expect("loopback server should bind");
+    let addr = srv.addr;
+
+    {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(b"GET /api/state HTTP/1.1\r\nHost: evil.example\r\n\r\n")
+            .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 403"));
+    }
+
+    {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(
+            format!("POST /api/pack HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", addr.port())
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 403"));
+    }
+
+    {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(
+            format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", addr.port()).as_bytes(),
+        )
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"));
+        assert!(resp.contains("X-Frame-Options: DENY"));
+        assert!(resp.contains("Content-Security-Policy:"));
+    }
+
+    srv.stop();
+}
 
 #[test]
 fn lz4_fast_hc_and_stream_cipher_round_trip() {
@@ -144,6 +221,7 @@ fn synthetic_pe_pack_inspect_unpack_diff_html_and_tamper_reject() {
         seed: Some(0x1337_C0DE),
         allow_expansion: true,
         level: CompressionLevel::Hc,
+        bcj: true,
         keep_resources: true,
         preserve_overlay: true,
     };
@@ -155,6 +233,8 @@ fn synthetic_pe_pack_inspect_unpack_diff_html_and_tamper_reject() {
     assert_eq!(rep.overlay_bytes, b"KIWI_OVERLAY_PAYLOAD_9876543210".len());
     assert!(packed.ends_with(b"KIWI_OVERLAY_PAYLOAD_9876543210"));
     assert_eq!(rep.original_oep_rva, 0x1000);
+    let dis = disassemble_packed_stub(&packed, 128).expect("stub disasm should succeed");
+    assert!(!dis.is_empty());
 
     let html = render_pack_report_html("synthetic.exe", &rep);
     assert!(html.contains("Virtual Address Layout"));
@@ -444,6 +524,7 @@ fn main() {
             seed: None,
             allow_expansion: false,
             level: CompressionLevel::Fast,
+            bcj: false,
             keep_resources: true,
             preserve_overlay: true,
         },
@@ -456,14 +537,16 @@ fn main() {
             seed: None,
             allow_expansion: false,
             level: CompressionLevel::Hc,
+            bcj: true,
             keep_resources: true,
             preserve_overlay: true,
         },
     )
     .expect("hc pack");
+    assert!(hc_rep.bcj_enabled, "BCJ should improve real x64 .text compression");
     assert!(
-        hc_rep.packed_size <= fast_rep.packed_size,
-        "HC ({}) should be <= Fast ({})",
+        hc_rep.packed_size < fast_rep.packed_size,
+        "HC+BCJ ({}) should shrink vs Fast ({})",
         hc_rep.packed_size,
         fast_rep.packed_size
     );
@@ -492,6 +575,7 @@ fn main() {
             seed: Some(0x2026_0419),
             allow_expansion: false,
             level: CompressionLevel::Hc,
+            bcj: true,
             keep_resources: true,
             preserve_overlay: true,
         },

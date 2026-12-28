@@ -27,6 +27,42 @@ pub fn apply_stream_mask(buf: &mut [u8], seed: u64) {
     }
 }
 
+pub fn bcj_x64_encode(buf: &mut [u8]) {
+    if buf.len() < 5 {
+        return;
+    }
+    let limit = buf.len() - 4;
+    let mut i = 0usize;
+    while i < limit {
+        if (buf[i] & 0xFE) == 0xE8 {
+            let rel = i32::from_le_bytes([buf[i + 1], buf[i + 2], buf[i + 3], buf[i + 4]]);
+            let abs = rel.wrapping_add((i + 5) as i32);
+            buf[i + 1..i + 5].copy_from_slice(&abs.to_le_bytes());
+            i += 5;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+pub fn bcj_x64_decode(buf: &mut [u8]) {
+    if buf.len() < 5 {
+        return;
+    }
+    let limit = buf.len() - 4;
+    let mut i = 0usize;
+    while i < limit {
+        if (buf[i] & 0xFE) == 0xE8 {
+            let abs = i32::from_le_bytes([buf[i + 1], buf[i + 2], buf[i + 3], buf[i + 4]]);
+            let rel = abs.wrapping_sub((i + 5) as i32);
+            buf[i + 1..i + 5].copy_from_slice(&rel.to_le_bytes());
+            i += 5;
+        } else {
+            i += 1;
+        }
+    }
+}
+
 #[inline]
 fn hash4(data: &[u8], pos: usize, bits: usize) -> usize {
     let v = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);

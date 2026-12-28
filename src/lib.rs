@@ -6,6 +6,7 @@ pub mod html_report;
 pub mod packer;
 pub mod pe;
 pub mod resources;
+pub mod server;
 pub mod stub;
 pub mod x64_asm;
 
@@ -18,8 +19,10 @@ pub const FLAG_HAS_EXT_META: u32 = 1 << 2;
 pub const FLAG_KEEP_RESOURCES: u32 = 1 << 3;
 pub const FLAG_OVERLAY_APPENDED: u32 = 1 << 4;
 pub const FLAG_LZ4_HC: u32 = 1 << 5;
+pub const FLAG_BCJ_X64: u32 = 1 << 6;
 
 pub const SEC_FLAG_STORED: u32 = 0x8000_0000;
+pub const SEC_FLAG_BCJ: u32 = 0x4000_0000;
 pub const SEC_PROT_MASK: u32 = 0x00FF_FFFF;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +38,7 @@ pub struct PackOptions {
     pub seed: Option<u64>,
     pub allow_expansion: bool,
     pub level: CompressionLevel,
+    pub bcj: bool,
     pub keep_resources: bool,
     pub preserve_overlay: bool,
 }
@@ -46,6 +50,7 @@ impl Default for PackOptions {
             seed: None,
             allow_expansion: true,
             level: CompressionLevel::Hc,
+            bcj: true,
             keep_resources: true,
             preserve_overlay: true,
         }
@@ -60,6 +65,8 @@ pub struct SectionStat {
     pub raw_size: u32,
     pub compressed_size: u32,
     pub stored_raw: bool,
+    #[serde(default)]
+    pub bcj_filtered: bool,
     pub ratio_pct: f64,
     pub win_protect: u32,
     pub orig_entropy: f64,
@@ -82,6 +89,8 @@ pub struct PackReport {
     pub ratio_pct: f64,
     pub encrypted: bool,
     pub compression_level: CompressionLevel,
+    #[serde(default)]
+    pub bcj_enabled: bool,
     pub stream_key: u64,
     pub original_oep_rva: u32,
     pub stub_entry_rva: u32,
@@ -108,6 +117,8 @@ pub struct PackInfo {
     pub flags: u32,
     pub encrypted: bool,
     pub lz4_hc: bool,
+    #[serde(default)]
+    pub bcj_enabled: bool,
     pub resources_preserved: bool,
     pub overlay_appended: bool,
     pub section_count: u32,
@@ -132,6 +143,8 @@ pub struct PackedSectionRecord {
     pub virtual_size: u32,
     pub win_protect: u32,
     pub stored_raw: bool,
+    #[serde(default)]
+    pub bcj_filtered: bool,
     pub orig_raw_offset: u32,
     pub orig_raw_size: u32,
 }

@@ -1,6 +1,6 @@
 use crate::compress::{LCG_ADD, LCG_MULT, SEC_KEY_MIX};
 use crate::x64_asm::{Reg::*, X64Asm};
-use crate::{SEC_FLAG_STORED, SEC_PROT_MASK};
+use crate::{SEC_FLAG_BCJ, SEC_FLAG_STORED, SEC_PROT_MASK};
 
 pub const HDR_FLAGS: i32 = 8;
 pub const HDR_SEC_COUNT: i32 = 12;
@@ -71,6 +71,9 @@ pub fn build_x64_unpacker_stub(stub_section_rva: u32, stub_entry_rva: u32) -> Re
     let lz_match_ext = a.new_label();
     let lz_match_copy = a.new_label();
     let lz_match_loop = a.new_label();
+    let sec_bcj = a.new_label();
+    let bcj_loop = a.new_label();
+    let bcj_step1 = a.new_label();
     let unpack_fail = a.new_label();
 
     a.bind(sec_loop);
@@ -129,7 +132,7 @@ pub fn build_x64_unpacker_stub(stub_section_rva: u32, stub_entry_rva: u32) -> Re
     a.bind(lz_start);
     a.bind(lz_loop);
     a.cmp_rr64(Rsi, R8);
-    a.jae(sec_next);
+    a.jae(sec_bcj);
 
     a.movzx_r32_m8(Rax, Rsi, 0);
     a.inc64(Rsi);
@@ -158,7 +161,7 @@ pub fn build_x64_unpacker_stub(stub_section_rva: u32, stub_entry_rva: u32) -> Re
     a.rep_movsb();
 
     a.cmp_rr64(Rsi, R8);
-    a.jae(sec_next);
+    a.jae(sec_bcj);
 
     a.lea_mem(R9, Rsi, 2);
     a.cmp_rr64(R9, R8);
@@ -200,6 +203,33 @@ pub fn build_x64_unpacker_stub(stub_section_rva: u32, stub_entry_rva: u32) -> Re
     a.dec32(Rcx);
     a.jne(lz_match_loop);
     a.jmp(lz_loop);
+
+    a.bind(sec_bcj);
+    a.test_m32_i32(R15, DESC_WIN_PROT, SEC_FLAG_BCJ);
+    a.je(sec_next);
+    a.mov_rm64(Rdi, Rsp, 0x30);
+    a.mov_rm64(R9, Rsp, 0x28);
+    a.sub_rr64(R9, Rdi);
+    a.cmp_ri64(R9, 5);
+    a.jb(sec_next);
+    a.sub_ri64(R9, 4);
+    a.xor_rr32(Rcx, Rcx);
+
+    a.bind(bcj_loop);
+    a.cmp_rr64(Rcx, R9);
+    a.jae(sec_next);
+    a.movzx_r32_m8_sib(Rax, Rdi, Rcx);
+    a.and_ri32(Rax, 0xFE);
+    a.cmp_ri32(Rax, 0xE8);
+    a.jne(bcj_step1);
+    a.lea_mem32(Rdx, Rcx, 5);
+    a.sub_mr32_sib_disp8(Rdi, Rcx, 1, Rdx);
+    a.add_ri64(Rcx, 5);
+    a.jmp(bcj_loop);
+
+    a.bind(bcj_step1);
+    a.inc64(Rcx);
+    a.jmp(bcj_loop);
 
     a.bind(sec_next);
     a.add_ri64(R15, DESC_SIZE);

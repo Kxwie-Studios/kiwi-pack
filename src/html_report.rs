@@ -13,41 +13,15 @@ fn perm_label(win_protect: u32) -> &'static str {
 
 fn perm_color(perm: &str) -> &'static str {
     match perm {
-        "R-X" | "--X" => "#5b9cf6",
-        "RW-" => "#3fb984",
-        "R--" => "#8b949e",
-        "RWX" => "#f26b6b",
-        _ => "#8b949e",
+        "R-X" | "--X" => "#4c8bf5",
+        "RW-" => "#62b88f",
+        "R--" => "#7b8598",
+        "RWX" => "#e06c75",
+        _ => "#7b8598",
     }
 }
 
-pub fn render_pack_report_html(input_name: &str, report: &PackReport) -> String {
-    let mut rows = String::new();
-    for s in &report.sections {
-        let prot = perm_label(s.win_protect);
-        let fill = s.ratio_pct.clamp(0.0, 100.0);
-        let tag = if s.stored_raw {
-            " <span class=\"tag\">RAW</span>"
-        } else {
-            ""
-        };
-        rows.push_str(&format!(
-            "<tr><td class=\"mono\">{}</td><td class=\"mono\">0x{:08x}</td><td class=\"mono\">{} B</td><td class=\"mono\">{} B{}</td><td><div class=\"bar\"><div class=\"fill\" style=\"width:{:.1}%\"></div></div><span class=\"mono muted\">{:.1}%</span></td><td class=\"mono\"><span class=\"perm\" style=\"border-color:{};color:{}\">{}</span></td><td class=\"mono\">{:.2} -> {:.2}</td></tr>",
-            esc(&s.name),
-            s.virtual_address,
-            s.raw_size,
-            s.compressed_size,
-            tag,
-            fill,
-            s.ratio_pct,
-            perm_color(prot),
-            perm_color(prot),
-            prot,
-            s.orig_entropy,
-            s.packed_entropy
-        ));
-    }
-
+fn build_svg_layout(report: &PackReport) -> String {
     let max_va = report
         .output_sections
         .iter()
@@ -56,126 +30,190 @@ pub fn render_pack_report_html(input_name: &str, report: &PackReport) -> String 
         .unwrap_or(0x10000)
         .max(1);
 
-    let mut orig_map = String::new();
+    let track_x = 76.0f64;
+    let track_w = 884.0f64;
+    let mut rects = String::new();
+
     for s in &report.sections {
-        let left = (f64::from(s.virtual_address) / f64::from(max_va)) * 100.0;
-        let width = ((f64::from(s.virtual_size.max(0x1000)) / f64::from(max_va)) * 100.0).max(2.0);
+        let x = track_x + (f64::from(s.virtual_address) / f64::from(max_va)) * track_w;
+        let w = ((f64::from(s.virtual_size.max(0x1000)) / f64::from(max_va)) * track_w).max(3.0);
         let prot = perm_label(s.win_protect);
-        orig_map.push_str(&format!(
-            "<div class=\"seg\" title=\"{} 0x{:x} ({} B, {})\" style=\"left:{:.2}%;width:{:.2}%;background:{}\"><span>{}</span></div>",
+        let col = perm_color(prot);
+        rects.push_str(&format!(
+            "<rect x=\"{x:.1}\" y=\"18\" width=\"{w:.1}\" height=\"16\" fill=\"{col}\" fill-opacity=\"0.82\" stroke=\"#111317\" stroke-width=\"1\"><title>{} 0x{:08x} ({} B, {})</title></rect>",
             esc(&s.name),
             s.virtual_address,
             s.virtual_size,
-            prot,
-            left.min(98.0),
-            width.min(100.0 - left.min(98.0)),
-            perm_color(prot),
-            esc(&s.name)
+            prot
         ));
+        if w >= 42.0 {
+            rects.push_str(&format!(
+                "<text x=\"{:.1}\" y=\"30\" fill=\"#0d1015\" font-family=\"Consolas,monospace\" font-size=\"10\" font-weight=\"600\">{}</text>",
+                x + 4.0,
+                esc(&s.name)
+            ));
+        }
     }
 
-    let mut pack_map = String::new();
     for s in &report.output_sections {
-        let left = (f64::from(s.virtual_address) / f64::from(max_va)) * 100.0;
-        let width = ((f64::from(s.virtual_size.max(0x1000)) / f64::from(max_va)) * 100.0).max(2.5);
-        pack_map.push_str(&format!(
-            "<div class=\"seg\" title=\"{} 0x{:x} ({} B, {})\" style=\"left:{:.2}%;width:{:.2}%;background:{}\"><span>{}</span></div>",
+        let x = track_x + (f64::from(s.virtual_address) / f64::from(max_va)) * track_w;
+        let w = ((f64::from(s.virtual_size.max(0x1000)) / f64::from(max_va)) * track_w).max(3.0);
+        let col = perm_color(&s.perm);
+        rects.push_str(&format!(
+            "<rect x=\"{x:.1}\" y=\"44\" width=\"{w:.1}\" height=\"16\" fill=\"{col}\" fill-opacity=\"0.82\" stroke=\"#111317\" stroke-width=\"1\"><title>{} 0x{:08x} ({} B, {})</title></rect>",
             esc(&s.name),
             s.virtual_address,
             s.virtual_size,
-            esc(&s.perm),
-            left.min(97.5),
-            width.min(100.0 - left.min(97.5)),
-            perm_color(&s.perm),
-            esc(&s.name)
+            esc(&s.perm)
+        ));
+        if w >= 46.0 {
+            rects.push_str(&format!(
+                "<text x=\"{:.1}\" y=\"56\" fill=\"#0d1015\" font-family=\"Consolas,monospace\" font-size=\"10\" font-weight=\"600\">{}</text>",
+                x + 4.0,
+                esc(&s.name)
+            ));
+        }
+    }
+
+    let mut ticks = String::new();
+    for step in 0..=4 {
+        let frac = step as f64 / 4.0;
+        let x = track_x + frac * track_w;
+        let va = (f64::from(max_va) * frac) as u32;
+        let anchor = if step == 0 {
+            "start"
+        } else if step == 4 {
+            "end"
+        } else {
+            "middle"
+        };
+        ticks.push_str(&format!(
+            "<line x1=\"{x:.1}\" y1=\"64\" x2=\"{x:.1}\" y2=\"69\" stroke=\"#313847\" stroke-width=\"1\"/>\
+             <text x=\"{x:.1}\" y=\"80\" text-anchor=\"{anchor}\" fill=\"#636d80\" font-family=\"Consolas,monospace\" font-size=\"10\">0x{va:x}</text>"
         ));
     }
 
-    let mut pills = String::new();
-    let add_pill = |buf: &mut String, label: &str, active: bool| {
-        let cls = if active { "pill on" } else { "pill" };
-        buf.push_str(&format!("<span class=\"{cls}\">{label}</span>"));
+    format!(
+        "<svg viewBox=\"0 0 980 86\" width=\"100%\" height=\"86\" xmlns=\"http://www.w3.org/2000/svg\">\
+         <text x=\"6\" y=\"30\" fill=\"#929cae\" font-family=\"Consolas,monospace\" font-size=\"11\">Original</text>\
+         <rect x=\"{track_x}\" y=\"18\" width=\"{track_w}\" height=\"16\" fill=\"#111317\" stroke=\"#252a35\" stroke-width=\"1\"/>\
+         <text x=\"6\" y=\"56\" fill=\"#929cae\" font-family=\"Consolas,monospace\" font-size=\"11\">Packed</text>\
+         <rect x=\"{track_x}\" y=\"44\" width=\"{track_w}\" height=\"16\" fill=\"#111317\" stroke=\"#252a35\" stroke-width=\"1\"/>\
+         {rects}{ticks}</svg>"
+    )
+}
+
+pub fn render_pack_report_html(input_name: &str, report: &PackReport) -> String {
+    let algo = match report.compression_level {
+        CompressionLevel::Hc => "LZ4-HC",
+        CompressionLevel::Fast => "LZ4-Fast",
     };
-    add_pill(&mut pills, if report.compression_level == CompressionLevel::Hc { "LZ4-HC" } else { "LZ4-Fast" }, true);
-    add_pill(&mut pills, "Stream XOR", report.encrypted);
-    add_pill(&mut pills, "ASLR", report.aslr_enabled);
-    add_pill(&mut pills, "W^X Strict", true);
-    add_pill(&mut pills, ".kiwipr Resources", report.resources_preserved);
-    add_pill(&mut pills, "Static TLS Bridge", report.static_tls_bridged);
-    add_pill(&mut pills, "Overlay Preserved", report.overlay_preserved);
+
+    let mut rows = String::new();
+    for s in &report.sections {
+        let prot = perm_label(s.win_protect);
+        let method = if s.stored_raw {
+            "STORED".to_string()
+        } else if s.bcj_filtered {
+            format!("{algo}+BCJ")
+        } else {
+            algo.to_string()
+        };
+        rows.push_str(&format!(
+            "<tr><td class=\"mono\">{}</td><td class=\"mono dim\">0x{:08x}</td><td class=\"num\">{} B</td><td class=\"num\">{} B</td><td class=\"mono dim\">{}</td><td class=\"num\">{:.1}%</td><td class=\"mono\" style=\"color:{}\">{}</td><td class=\"num dim\">{:.2} &rarr; {:.2}</td></tr>",
+            esc(&s.name),
+            s.virtual_address,
+            s.raw_size,
+            s.compressed_size,
+            esc(&method),
+            s.ratio_pct,
+            perm_color(prot),
+            prot,
+            s.orig_entropy,
+            s.packed_entropy
+        ));
+    }
+
+    let mut flags: Vec<&str> = vec![algo, "W^X"];
+    if report.bcj_enabled {
+        flags.push("BCJ-x64");
+    }
+    if report.encrypted {
+        flags.push("Stream-XOR");
+    }
+    if report.aslr_enabled {
+        flags.push("ASLR");
+    }
+    if report.static_tls_bridged {
+        flags.push("Static-TLS");
+    }
+    if report.resources_preserved {
+        flags.push(".kiwipr");
+    }
+    if report.overlay_preserved {
+        flags.push("Overlay");
+    }
 
     let triage_val = match (&report.pe_lens_score, &report.pe_lens_verdict) {
         (Some(score), Some(verdict)) => format!("{score}/100 ({})", esc(verdict)),
         _ => "N/A".to_string(),
     };
 
-    let saved = report.original_size as isize - report.packed_size as isize;
+    let delta = report.packed_size as isize - report.original_size as isize;
     let sec_names = report
         .output_sections
         .iter()
         .map(|s| s.name.as_str())
         .collect::<Vec<_>>()
         .join(" / ");
+    let svg = build_svg_layout(report);
 
     format!(
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"/><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/><title>kiwi-pack · {}</title><style>
-:root{{--bg:#0a0b0e;--chrome:#0f1116;--card:#13161d;--line:rgba(255,255,255,.08);--ink:#eceef2;--ink2:#98a1b3;--ink3:#677082;--accent:#5b9cf6;--good:#3fb984;--mono:'JetBrains Mono',Consolas,monospace;--sans:Inter,-apple-system,sans-serif}}
-*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:13px;line-height:1.5;padding:28px}}
-.wrap{{max-width:1020px;margin:0 auto}}.hdr{{display:flex;justify-content:space-between;align-items:baseline;border-bottom:1px solid var(--line);padding-bottom:14px;margin-bottom:14px;gap:12px;flex-wrap:wrap}}
-h1{{margin:0;font-size:18px;font-weight:600;letter-spacing:-.02em}}.sub{{color:var(--ink3);font-family:var(--mono);font-size:12px}}
-.pills{{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:16px}}.pill{{font-family:var(--mono);font-size:11px;padding:3px 8px;border-radius:4px;border:1px solid var(--line);color:var(--ink3);background:var(--chrome)}}
-.pill.on{{border-color:rgba(91,156,246,.38);color:#c9dfff;background:rgba(91,156,246,.09)}}
-.strip{{display:flex;flex-wrap:wrap;border:1px solid var(--line);border-radius:6px;background:var(--chrome);margin-bottom:18px}}
-.cell{{padding:10px 14px;border-right:1px solid var(--line);flex:1;min-width:126px}}.cell:last-child{{border-right:none}}
-.k{{font-size:10px;text-transform:uppercase;letter-spacing:.06em;color:var(--ink3)}}.v{{font-family:var(--mono);font-size:13.5px;font-weight:500;margin-top:2px}}
-.v.good{{color:var(--good)}}.map-box{{border:1px solid var(--line);border-radius:6px;background:var(--chrome);padding:14px;margin-bottom:18px}}
-.map-title{{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--ink3);margin-bottom:10px}}
-.track-row{{display:flex;align-items:center;gap:10px;margin-bottom:8px}}.track-row:last-child{{margin-bottom:0}}
-.track-lbl{{width:68px;font-family:var(--mono);font-size:11px;color:var(--ink2)}}.track{{position:relative;flex:1;height:22px;background:var(--bg);border:1px solid var(--line);border-radius:4px;overflow:hidden}}
-.seg{{position:absolute;top:2px;bottom:2px;border-radius:3px;opacity:.85;overflow:hidden;display:flex;align-items:center;padding:0 5px}}
-.seg span{{font-family:var(--mono);font-size:10px;color:#0a0b0e;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
-table{{width:100%;border-collapse:collapse;border:1px solid var(--line);border-radius:6px;overflow:hidden;background:var(--chrome)}}
-th{{text-align:left;font-size:10.5px;text-transform:uppercase;letter-spacing:.05em;color:var(--ink3);padding:8px 10px;border-bottom:1px solid var(--line)}}
-td{{padding:8px 10px;border-bottom:1px solid var(--line)}}.mono{{font-family:var(--mono);font-size:12px}}.muted{{color:var(--ink2)}}
-.bar{{display:inline-block;width:64px;height:6px;background:var(--bg);border:1px solid var(--line);border-radius:3px;overflow:hidden;vertical-align:middle;margin-right:7px}}
-.fill{{height:100%;background:var(--accent)}}.perm{{font-size:11px;padding:1px 6px;border-radius:3px;border:1px solid}}
-.tag{{font-size:10px;padding:1px 4px;border-radius:3px;border:1px solid var(--line);color:var(--ink2);margin-left:4px}}
-.foot{{margin-top:14px;color:var(--ink3);font-family:var(--mono);font-size:11px;word-break:break-all;line-height:1.7}}
+:root{{--bg:#111317;--panel:#15181e;--surface:#1a1e26;--line:#252a35;--ink:#d8dde7;--ink2:#929cae;--ink3:#636d80;--accent:#4c8bf5;--good:#62b88f;--mono:'JetBrains Mono',Consolas,monospace;--sans:'Segoe UI',Inter,-apple-system,sans-serif}}
+*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:12px;line-height:1.45;padding:24px}}
+.wrap{{max-width:1000px;margin:0 auto;border:1px solid var(--line);background:var(--panel)}}
+.bar{{display:flex;justify-content:space-between;align-items:center;padding:8px 12px;background:var(--surface);border-bottom:1px solid var(--line);font-family:var(--mono);font-size:11.5px;gap:12px;flex-wrap:wrap}}
+.bar strong{{color:var(--ink);font-weight:600}}.dim{{color:var(--ink2)}}.muted{{color:var(--ink3)}}.good{{color:var(--good)}}
+.meta-tbl{{width:100%;border-collapse:collapse;border-bottom:1px solid var(--line)}}
+.meta-tbl td{{padding:6px 12px;border-right:1px solid var(--line);border-bottom:1px solid var(--line);font-family:var(--mono);font-size:11px;white-space:nowrap}}
+.meta-tbl td:last-child{{border-right:none}}.meta-tbl tr:last-child td{{border-bottom:none}}
+.mk{{color:var(--ink3);margin-right:6px}}
+.sec-hdr{{padding:6px 12px;background:var(--surface);border-bottom:1px solid var(--line);font-family:var(--mono);font-size:10.5px;text-transform:uppercase;letter-spacing:.05em;color:var(--ink3);display:flex;justify-content:space-between}}
+.map-wrap{{padding:8px 12px;border-bottom:1px solid var(--line);background:var(--bg)}}
+table.grid{{width:100%;border-collapse:collapse}}
+table.grid th{{text-align:left;padding:6px 10px;background:var(--surface);border-bottom:1px solid var(--line);border-right:1px solid var(--line);font-size:10px;text-transform:uppercase;letter-spacing:.05em;color:var(--ink3)}}
+table.grid th:last-child{{border-right:none}}
+table.grid td{{padding:5px 10px;border-bottom:1px solid rgba(37,42,53,.65);font-size:11.5px}}
+.mono{{font-family:var(--mono);font-size:11px}}.num{{text-align:right;font-family:var(--mono);font-size:11px}}
+.foot{{padding:8px 12px;background:var(--panel);font-family:var(--mono);font-size:10.5px;color:var(--ink3);line-height:1.7;word-break:break-all}}
 </style></head><body><div class=\"wrap\">
-<div class=\"hdr\"><h1>kiwi-pack · {}</h1><span class=\"sub\">W^X PE32+ ({})</span></div>
-<div class=\"pills\">{}</div>
-<div class=\"strip\">
-<div class=\"cell\"><div class=\"k\">Original</div><div class=\"v\">{:.1} KB</div></div>
-<div class=\"cell\"><div class=\"k\">Packed</div><div class=\"v good\">{:.1} KB ({:.1}%)</div></div>
-<div class=\"cell\"><div class=\"k\">Delta</div><div class=\"v\">{:+} B</div></div>
-<div class=\"cell\"><div class=\"k\">OEP -> Stub</div><div class=\"v\">0x{:06x} -> 0x{:06x}</div></div>
-<div class=\"cell\"><div class=\"k\">Stub Size</div><div class=\"v\">{} B</div></div>
-<div class=\"cell\"><div class=\"k\">pe-lens</div><div class=\"v\">{}</div></div>
-<div class=\"cell\"><div class=\"k\">CheckSum</div><div class=\"v good\">{}</div></div>
-</div>
-<div class=\"map-box\"><div class=\"map-title\">Virtual Address Layout (0x0 .. 0x{:x})</div>
-<div class=\"track-row\"><div class=\"track-lbl\">Original</div><div class=\"track\">{}</div></div>
-<div class=\"track-row\"><div class=\"track-lbl\">Packed</div><div class=\"track\">{}</div></div>
-</div>
-<table><thead><tr><th>Section</th><th>RVA</th><th>Raw</th><th>Packed</th><th>Ratio</th><th>W^X</th><th>Entropy</th></tr></thead><tbody>{}</tbody></table>
-<div class=\"foot\">Original BLAKE3: {}<br/>Packed BLAKE3: {}<br/>Packed SHA-256: {}</div>
+<div class=\"bar\"><div><strong>kiwi-pack 1.2.0</strong> &middot; {} <span class=\"muted\">({})</span></div><div class=\"dim\">{}</div></div>
+<table class=\"meta-tbl\">
+<tr><td><span class=\"mk\">Size</span>{:.1} KB &rarr; <span class=\"good\">{:.1} KB</span> ({:.1}%, {:+} B)</td><td><span class=\"mk\">Entry</span>0x{:08x} &rarr; 0x{:08x}</td><td><span class=\"mk\">Stub</span>{} B (x86_64 PIC)</td></tr>
+<tr><td><span class=\"mk\">pe-lens</span>{}</td><td><span class=\"mk\">CheckSum</span><span class=\"good\">{}</span></td><td><span class=\"mk\">Extras</span>rsrc={} B &middot; overlay={} B</td></tr>
+</table>
+<div class=\"sec-hdr\"><span>Virtual Address Layout</span><span>R-X code &middot; RW- data &middot; R-- rodata</span></div>
+<div class=\"map-wrap\">{}</div>
+<table class=\"grid\"><thead><tr><th>Section</th><th>RVA</th><th style=\"text-align:right\">Raw</th><th style=\"text-align:right\">Packed</th><th>Method</th><th style=\"text-align:right\">Ratio</th><th>W^X</th><th style=\"text-align:right\">Entropy</th></tr></thead><tbody>{}</tbody></table>
+<div class=\"foot\">Orig BLAKE3 &nbsp;&nbsp;: {}<br/>Packed BLAKE3 : {}<br/>Packed SHA-256: {}</div>
 </div></body></html>",
         esc(input_name),
         esc(input_name),
         esc(&sec_names),
-        pills,
+        esc(&flags.join(" · ")),
         report.original_size as f64 / 1024.0,
         report.packed_size as f64 / 1024.0,
         report.ratio_pct,
-        -saved,
+        delta,
         report.original_oep_rva,
         report.stub_entry_rva,
         report.stub_code_size,
         triage_val,
         if report.checksum_valid { "Valid" } else { "Pending" },
-        max_va,
-        orig_map,
-        pack_map,
+        report.resource_bytes,
+        report.overlay_bytes,
+        svg,
         rows,
         report.original_blake3,
         report.packed_blake3,

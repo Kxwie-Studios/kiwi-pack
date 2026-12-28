@@ -159,6 +159,12 @@ impl X64Asm {
         self.emit_modrm_mem(dst.low(), base, disp);
     }
 
+    pub fn lea_mem32(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.emit_rex(false, dst.hi(), false, base.hi());
+        self.code.push(0x8D);
+        self.emit_modrm_mem(dst.low(), base, disp);
+    }
+
     pub fn lea_base_index(&mut self, dst: Reg, base: Reg, index: Reg) {
         self.emit_rex(true, dst.hi(), index.hi(), base.hi());
         self.code.push(0x8D);
@@ -220,6 +226,13 @@ impl X64Asm {
         self.emit_modrm_mem(dst.low(), base, disp);
     }
 
+    pub fn movzx_r32_m8_sib(&mut self, dst: Reg, base: Reg, index: Reg) {
+        self.emit_rex(false, dst.hi(), index.hi(), base.hi());
+        self.code.push(0x0F);
+        self.code.push(0xB6);
+        self.emit_modrm_base_index(dst.low(), base, index);
+    }
+
     pub fn movzx_r32_m16(&mut self, dst: Reg, base: Reg, disp: i32) {
         self.emit_rex(false, dst.hi(), false, base.hi());
         self.code.push(0x0F);
@@ -273,6 +286,15 @@ impl X64Asm {
         self.emit_rex(true, src.hi(), false, dst.hi());
         self.code.push(0x29);
         self.emit_modrm_reg(src.low(), dst);
+    }
+
+    pub fn sub_mr32_sib_disp8(&mut self, base: Reg, index: Reg, disp: i8, src: Reg) {
+        assert_ne!(index, Reg::Rsp, "RSP cannot be encoded as SIB index register");
+        self.emit_rex(false, src.hi(), index.hi(), base.hi());
+        self.code.push(0x29);
+        self.code.push(0x40 | (src.low() << 3) | 4);
+        self.code.push((index.low() << 3) | base.low());
+        self.code.push(disp as u8);
     }
 
     pub fn xor_rr64(&mut self, dst: Reg, src: Reg) {
@@ -426,6 +448,19 @@ impl X64Asm {
         self.emit_rex(true, reg.hi(), false, base.hi());
         self.code.push(0x3B);
         self.emit_modrm_mem(reg.low(), base, disp);
+    }
+
+    pub fn cmp_ri64(&mut self, a: Reg, imm: i32) {
+        self.emit_rex(true, false, false, a.hi());
+        if (-128..=127).contains(&imm) {
+            self.code.push(0x83);
+            self.emit_modrm_reg(7, a);
+            self.code.push(imm as i8 as u8);
+        } else {
+            self.code.push(0x81);
+            self.emit_modrm_reg(7, a);
+            self.code.extend_from_slice(&imm.to_le_bytes());
+        }
     }
 
     pub fn cmp_ri32(&mut self, a: Reg, imm: i32) {

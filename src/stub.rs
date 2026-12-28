@@ -1,0 +1,400 @@
+use crate::compress::{LCG_ADD, LCG_MULT, SEC_KEY_MIX};
+use crate::x64_asm::{Reg::*, X64Asm};
+
+pub const HDR_FLAGS: i32 = 8;
+pub const HDR_SEC_COUNT: i32 = 12;
+pub const HDR_ORIG_OEP: i32 = 16;
+pub const HDR_ORIG_IMPORT: i32 = 20;
+pub const HDR_ORIG_RELOC_RVA: i32 = 24;
+pub const HDR_ORIG_RELOC_SIZE: i32 = 28;
+pub const HDR_ORIG_TLS: i32 = 32;
+pub const HDR_STUB_IAT: i32 = 36;
+pub const HDR_ORIG_IMAGE_BASE: i32 = 40;
+pub const HDR_STREAM_KEY: i32 = 48;
+pub const HDR_SEC_TABLE: i32 = 56;
+
+pub const DESC_SIZE: i32 = 32;
+pub const DESC_DEST_RVA: i32 = 0;
+pub const DESC_UNPACKED_SIZE: i32 = 4;
+pub const DESC_COMP_RVA: i32 = 8;
+pub const DESC_COMP_SIZE: i32 = 12;
+pub const DESC_VSIZE: i32 = 16;
+pub const DESC_WIN_PROT: i32 = 20;
+
+pub const IAT_LOAD_LIBRARY_A: i32 = 0;
+pub const IAT_GET_PROC_ADDR: i32 = 8;
+pub const IAT_VIRTUAL_PROTECT: i32 = 16;
+pub const IAT_EXIT_PROCESS: i32 = 24;
+
+pub fn build_x64_unpacker_stub(stub_section_rva: u32, stub_entry_rva: u32) -> Result<Vec<u8>, String> {
+    let mut a = X64Asm::new();
+
+    a.push(Rbx);
+    a.push(Rbp);
+    a.push(Rsi);
+    a.push(Rdi);
+    a.push(R12);
+    a.push(R13);
+    a.push(R14);
+    a.push(R15);
+    a.sub_ri64(Rsp, 0x38);
+    a.cld();
+
+    a.lea_rip_zero(Rax);
+    let rip_after_lea_rva = stub_entry_rva.wrapping_add(a.pos() as u32);
+    a.mov_ri32(Rcx, rip_after_lea_rva);
+    a.sub_rr64(Rax, Rcx);
+    a.mov_rr64(R12, Rax);
+
+    a.mov_ri32(Rax, stub_section_rva);
+    a.lea_base_index(R13, R12, Rax);
+
+    a.mov_rm32(Rax, R13, HDR_STUB_IAT);
+    a.lea_base_index(R14, R12, Rax);
+
+    a.xor_rr32(Rbx, Rbx);
+    a.mov_rm32(Rbp, R13, HDR_SEC_COUNT);
+    a.mov_rm32(Rax, R13, HDR_SEC_TABLE);
+    a.lea_base_index(R15, R12, Rax);
+
+    let sec_loop = a.new_label();
+    let sec_next = a.new_label();
+    let sec_done = a.new_label();
+    let no_decrypt = a.new_label();
+    let dec_loop = a.new_label();
+    let lz_loop = a.new_label();
+    let lz_lit_ext = a.new_label();
+    let lz_lit_copy = a.new_label();
+    let lz_match_ext = a.new_label();
+    let lz_match_copy = a.new_label();
+    let lz_match_loop = a.new_label();
+
+    a.bind(sec_loop);
+    a.cmp_rr32(Rbx, Rbp);
+    a.jae(sec_done);
+
+    a.mov_rm32(Rcx, R15, DESC_COMP_SIZE);
+    a.test_rr32(Rcx, Rcx);
+    a.je(sec_next);
+    a.mov_rm32(Rax, R15, DESC_UNPACKED_SIZE);
+    a.test_rr32(Rax, Rax);
+    a.je(sec_next);
+
+    a.mov_rm32(Rax, R15, DESC_COMP_RVA);
+    a.lea_base_index(Rsi, R12, Rax);
+
+    a.test_m32_i32(R13, HDR_FLAGS, 1);
+    a.je(no_decrypt);
+
+    a.mov_rr64(R8, Rbx);
+    a.mov_ri64(R9, SEC_KEY_MIX);
+    a.imul_rr64(R8, R9);
+    a.mov_rm64(R9, R13, HDR_STREAM_KEY);
+    a.xor_rr64(R8, R9);
+    a.mov_ri64(R9, LCG_MULT);
+    a.mov_ri64(R10, LCG_ADD);
+    a.mov_rr64(Rdi, Rsi);
+    a.mov_rr32(Rdx, Rcx);
+
+    a.bind(dec_loop);
+    a.imul_rr64(R8, R9);
+    a.add_rr64(R8, R10);
+    a.mov_rr64(Rax, R8);
+    a.shr_ri64(Rax, 56);
+    a.xor_m8_al(Rdi);
+    a.inc64(Rdi);
+    a.dec32(Rdx);
+    a.jne(dec_loop);
+
+    a.bind(no_decrypt);
+    a.lea_base_index(R8, Rsi, Rcx);
+    a.mov_rm32(Rax, R15, DESC_DEST_RVA);
+    a.lea_base_index(Rdi, R12, Rax);
+
+    a.bind(lz_loop);
+    a.cmp_rr64(Rsi, R8);
+    a.jae(sec_next);
+
+    a.movzx_r32_m8(Rax, Rsi, 0);
+    a.inc64(Rsi);
+
+    a.mov_rr32(Rcx, Rax);
+    a.shr_ri32(Rcx, 4);
+    a.cmp_ri32(Rcx, 15);
+    a.jne(lz_lit_copy);
+
+    a.bind(lz_lit_ext);
+    a.movzx_r32_m8(Rdx, Rsi, 0);
+    a.inc64(Rsi);
+    a.add_rr32(Rcx, Rdx);
+    a.cmp_ri32(Rdx, 255);
+    a.je(lz_lit_ext);
+
+    a.bind(lz_lit_copy);
+    a.rep_movsb();
+
+    a.cmp_rr64(Rsi, R8);
+    a.jae(sec_next);
+
+    a.movzx_r32_m16(Rdx, Rsi, 0);
+    a.add_ri64(Rsi, 2);
+
+    a.and_ri32(Rax, 0x0F);
+    a.add_ri32(Rax, 4);
+    a.cmp_ri32(Rax, 19);
+    a.jne(lz_match_copy);
+
+    a.bind(lz_match_ext);
+    a.movzx_r32_m8(R9, Rsi, 0);
+    a.inc64(Rsi);
+    a.add_rr32(Rax, R9);
+    a.cmp_ri32(R9, 255);
+    a.je(lz_match_ext);
+
+    a.bind(lz_match_copy);
+    a.mov_rr64(R10, Rdi);
+    a.sub_rr64(R10, Rdx);
+    a.mov_rr32(Rcx, Rax);
+
+    a.bind(lz_match_loop);
+    a.mov_al_m8(R10);
+    a.mov_m8_al(Rdi);
+    a.inc64(R10);
+    a.inc64(Rdi);
+    a.dec32(Rcx);
+    a.jne(lz_match_loop);
+    a.jmp(lz_loop);
+
+    a.bind(sec_next);
+    a.add_ri64(R15, DESC_SIZE);
+    a.inc64(Rbx);
+    a.jmp(sec_loop);
+
+    a.bind(sec_done);
+
+    let reloc_done = a.new_label();
+    let reloc_blk_loop = a.new_label();
+    let reloc_ent_loop = a.new_label();
+    let reloc_chk3 = a.new_label();
+    let reloc_ent_next = a.new_label();
+    let reloc_blk_next = a.new_label();
+
+    a.mov_rr64(Rbp, R12);
+    a.mov_rm64(Rax, R13, HDR_ORIG_IMAGE_BASE);
+    a.sub_rr64(Rbp, Rax);
+    a.test_rr64(Rbp, Rbp);
+    a.je(reloc_done);
+
+    a.mov_rm32(Rax, R13, HDR_ORIG_RELOC_RVA);
+    a.test_rr32(Rax, Rax);
+    a.je(reloc_done);
+    a.mov_rm32(Rcx, R13, HDR_ORIG_RELOC_SIZE);
+    a.cmp_ri32(Rcx, 8);
+    a.jb(reloc_done);
+
+    a.lea_base_index(Rsi, R12, Rax);
+    a.lea_base_index(R8, Rsi, Rcx);
+
+    a.bind(reloc_blk_loop);
+    a.lea_mem(Rax, Rsi, 8);
+    a.cmp_rr64(Rax, R8);
+    a.ja(reloc_done);
+
+    a.mov_rm32(R9, Rsi, 0);
+    a.mov_rm32(R10, Rsi, 4);
+    a.cmp_ri32(R10, 8);
+    a.jb(reloc_done);
+
+    a.lea_base_index(Rax, Rsi, R10);
+    a.cmp_rr64(Rax, R8);
+    a.ja(reloc_done);
+
+    a.mov_rr32(Rcx, R10);
+    a.sub_ri32(Rcx, 8);
+    a.shr_ri32(Rcx, 1);
+    a.lea_mem(Rdx, Rsi, 8);
+
+    a.bind(reloc_ent_loop);
+    a.test_rr32(Rcx, Rcx);
+    a.je(reloc_blk_next);
+
+    a.movzx_r32_m16(Rax, Rdx, 0);
+    a.mov_rr32(R11, Rax);
+    a.shr_ri32(R11, 12);
+    a.and_ri32(Rax, 0x0FFF);
+    a.add_rr32(Rax, R9);
+    a.lea_base_index(Rdi, R12, Rax);
+
+    a.cmp_ri32(R11, 10);
+    a.jne(reloc_chk3);
+    a.add_mr64(Rdi, Rbp);
+    a.jmp(reloc_ent_next);
+
+    a.bind(reloc_chk3);
+    a.cmp_ri32(R11, 3);
+    a.jne(reloc_ent_next);
+    a.add_mr32(Rdi, Rbp);
+
+    a.bind(reloc_ent_next);
+    a.add_ri64(Rdx, 2);
+    a.dec32(Rcx);
+    a.jmp(reloc_ent_loop);
+
+    a.bind(reloc_blk_next);
+    a.add_rr64(Rsi, R10);
+    a.jmp(reloc_blk_loop);
+
+    a.bind(reloc_done);
+
+    let imp_done = a.new_label();
+    let imp_dll_loop = a.new_label();
+    let imp_use_ft = a.new_label();
+    let imp_thunk_loop = a.new_label();
+    let imp_by_ord = a.new_label();
+    let imp_call_gpa = a.new_label();
+    let imp_next_dll = a.new_label();
+    let imp_fail_dll = a.new_label();
+    let imp_fail_sym = a.new_label();
+
+    a.mov_rm32(Rax, R13, HDR_ORIG_IMPORT);
+    a.test_rr32(Rax, Rax);
+    a.je(imp_done);
+    a.lea_base_index(Rbx, R12, Rax);
+
+    a.bind(imp_dll_loop);
+    a.mov_rm32(Rax, Rbx, 12);
+    a.mov_rm32(Rdx, Rbx, 16);
+    a.test_rr32(Rax, Rax);
+    a.jne(imp_use_ft);
+    a.test_rr32(Rdx, Rdx);
+    a.je(imp_done);
+
+    a.bind(imp_use_ft);
+    a.lea_base_index(Rcx, R12, Rax);
+    a.call_m64(R14, IAT_LOAD_LIBRARY_A);
+    a.test_rr64(Rax, Rax);
+    a.je(imp_fail_dll);
+    a.mov_rr64(Rbp, Rax);
+
+    a.mov_rm32(Rax, Rbx, 0);
+    a.mov_rm32(Rdx, Rbx, 16);
+    a.test_rr32(Rax, Rax);
+    let ilt_ready = a.new_label();
+    a.jne(ilt_ready);
+    a.mov_rr32(Rax, Rdx);
+    a.bind(ilt_ready);
+
+    a.lea_base_index(Rsi, R12, Rax);
+    a.lea_base_index(Rdi, R12, Rdx);
+
+    a.bind(imp_thunk_loop);
+    a.mov_rm64(Rax, Rsi, 0);
+    a.test_rr64(Rax, Rax);
+    a.je(imp_next_dll);
+
+    a.bt_ri64(Rax, 63);
+    a.jc(imp_by_ord);
+
+    a.lea_base_index(Rdx, R12, Rax);
+    a.add_ri64(Rdx, 2);
+    a.jmp(imp_call_gpa);
+
+    a.bind(imp_by_ord);
+    a.and_ri32(Rax, 0xFFFF);
+    a.mov_rr64(Rdx, Rax);
+
+    a.bind(imp_call_gpa);
+    a.mov_rr64(Rcx, Rbp);
+    a.call_m64(R14, IAT_GET_PROC_ADDR);
+    a.test_rr64(Rax, Rax);
+    a.je(imp_fail_sym);
+
+    a.mov_mr64(Rdi, 0, Rax);
+    a.add_ri64(Rsi, 8);
+    a.add_ri64(Rdi, 8);
+    a.jmp(imp_thunk_loop);
+
+    a.bind(imp_next_dll);
+    a.add_ri64(Rbx, 20);
+    a.jmp(imp_dll_loop);
+
+    a.bind(imp_fail_dll);
+    a.mov_ri32(Rcx, 0xC000_0135);
+    a.call_m64(R14, IAT_EXIT_PROCESS);
+
+    a.bind(imp_fail_sym);
+    a.mov_ri32(Rcx, 0xC000_0139);
+    a.call_m64(R14, IAT_EXIT_PROCESS);
+
+    a.bind(imp_done);
+
+    let prot_loop = a.new_label();
+    let prot_next = a.new_label();
+    let prot_done = a.new_label();
+
+    a.xor_rr32(Rbx, Rbx);
+    a.mov_rm32(Rbp, R13, HDR_SEC_COUNT);
+    a.mov_rm32(Rax, R13, HDR_SEC_TABLE);
+    a.lea_base_index(R15, R12, Rax);
+
+    a.bind(prot_loop);
+    a.cmp_rr32(Rbx, Rbp);
+    a.jae(prot_done);
+
+    a.mov_rm32(Rdx, R15, DESC_VSIZE);
+    a.test_rr32(Rdx, Rdx);
+    a.je(prot_next);
+
+    a.mov_rm32(Rax, R15, DESC_DEST_RVA);
+    a.lea_base_index(Rcx, R12, Rax);
+    a.mov_rm32(R8, R15, DESC_WIN_PROT);
+    a.lea_mem(R9, Rsp, 0x20);
+    a.call_m64(R14, IAT_VIRTUAL_PROTECT);
+
+    a.bind(prot_next);
+    a.add_ri64(R15, DESC_SIZE);
+    a.inc64(Rbx);
+    a.jmp(prot_loop);
+
+    a.bind(prot_done);
+
+    let tls_done = a.new_label();
+    let tls_loop = a.new_label();
+
+    a.mov_rm32(Rax, R13, HDR_ORIG_TLS);
+    a.test_rr32(Rax, Rax);
+    a.je(tls_done);
+
+    a.lea_base_index(Rbx, R12, Rax);
+    a.mov_rm64(Rsi, Rbx, 24);
+    a.test_rr64(Rsi, Rsi);
+    a.je(tls_done);
+
+    a.bind(tls_loop);
+    a.mov_rm64(Rax, Rsi, 0);
+    a.test_rr64(Rax, Rax);
+    a.je(tls_done);
+    a.mov_rr64(Rcx, R12);
+    a.mov_ri32(Rdx, 1);
+    a.xor_rr32(R8, R8);
+    a.call_r64(Rax);
+    a.add_ri64(Rsi, 8);
+    a.jmp(tls_loop);
+
+    a.bind(tls_done);
+
+    a.mov_rm32(Rax, R13, HDR_ORIG_OEP);
+    a.lea_base_index(Rax, R12, Rax);
+    a.add_ri64(Rsp, 0x38);
+    a.pop(R15);
+    a.pop(R14);
+    a.pop(R13);
+    a.pop(R12);
+    a.pop(Rdi);
+    a.pop(Rsi);
+    a.pop(Rbp);
+    a.pop(Rbx);
+    a.jmp_r64(Rax);
+
+    a.finish()
+}

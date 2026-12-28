@@ -3,23 +3,28 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use pe_lens::{analyze_bytes, AnalyzeOptions};
 
 use crate::compress::{
-    apply_stream_mask, lz4_compress_block, lz4_decompress_block, section_stream_key,
+    apply_stream_mask, lz4_compress_block_with_level, lz4_decompress_block, section_stream_key,
 };
 use crate::pe::{
     align_up_u32, align_up_usize, compute_pe_checksum, read_u32_le, read_u64_le, write_u16_le,
     write_u32_le, write_u64_le, ParsedPe64, DIR_BASERELOC, DIR_BOUND_IMPORT, DIR_COM_DESCRIPTOR,
     DIR_DEBUG, DIR_DELAY_IMPORT, DIR_EXCEPTION, DIR_EXPORT, DIR_IAT, DIR_IMPORT, DIR_LOAD_CONFIG,
-    DIR_RESOURCE, DIR_SECURITY, DIR_TLS, IMAGE_FILE_DLL, IMAGE_SCN_CNT_CODE,
-    IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_CNT_UNINITIALIZED_DATA, IMAGE_SCN_MEM_EXECUTE,
-    IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE,
+    DIR_RESOURCE, DIR_SECURITY, DIR_TLS, IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE,
+    IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY, IMAGE_DLLCHARACTERISTICS_GUARD_CF,
+    IMAGE_DLLCHARACTERISTICS_NX_COMPAT, IMAGE_FILE_DLL, IMAGE_FILE_RELOCS_STRIPPED,
+    IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_CNT_UNINITIALIZED_DATA,
+    IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE,
 };
+use crate::resources::build_preserved_rsrc_section;
 use crate::stub::build_x64_unpacker_stub;
 use crate::{
-    blake3_hex, hex_encode, sha256_hex, shannon_entropy, PackInfo, PackOptions, PackReport,
-    PackedSectionRecord, SectionStat, UnpackReport, FLAG_ENCRYPTED, FLAG_STATIC_META, PACK_MAGIC,
+    blake3_hex, hex_encode, sha256_hex, shannon_entropy, CompressionLevel, OutputSectionLayout,
+    PackInfo, PackOptions, PackReport, PackedSectionRecord, SectionStat, UnpackReport,
+    FLAG_ENCRYPTED, FLAG_HAS_EXT_META, FLAG_KEEP_RESOURCES, FLAG_LZ4_HC, FLAG_OVERLAY_APPENDED,
+    FLAG_STATIC_META, PACK_MAGIC, SEC_FLAG_STORED, SEC_PROT_MASK,
 };
 
-const PACK_HEADER_SIZE: usize = 128;
+const PACK_HEADER_SIZE: usize = 144;
 const SEC_DESC_SIZE: usize = 32;
 const STUB_APIS: [&str; 4] = [
     "LoadLibraryA",
@@ -41,10 +46,127 @@ fn derive_stream_key(seed: Option<u64>, orig_blake3: &[u8; 32]) -> u64 {
     k | 1
 }
 
+struct StaticTlsTemplate {
+    raw_bytes: Vec<u8>,
+    size_of_zero_fill: u32,
+    characteristics: u32,
+}
+
+fn extract_static_tls_template(pe: &ParsedPe64, input: &[u8]) -> Option<StaticTlsTemplate> {
+    let dir = pe.data_dirs[DIR_TLS];
+    if dir.rva == 0 || dir.size < 40 {
+        return None;
+    }
+    let off = pe.rva_to_offset(dir.rva, input.len())?;
+    if off + 40 > input.len() {
+        return None;
+    }
+    let start_va = read_u64_le(input, off).ok()?;
+    let end_va = read_u64_le(input, off + 8).ok()?;
+    let idx_va = read_u64_le(input, off + 16).ok()?;
+    let size_of_zero_fill = read_u32_le(input, off + 32).ok()?;
+    let characteristics = read_u32_le(input, off + 36).ok()?;
+    if idx_va == 0 {
+        return None;
+    }
+    if start_va == 0 || end_va < start_va || start_va < pe.image_base {
+        return None;
+    }
+    let tmpl_len = (end_va - start_va) as usize;
+    if tmpl_len > 4 * 1024 * 1024 {
+        return None;
+    }
+    let mut raw_bytes = vec![0u8; tmpl_len];
+    if tmpl_len > 0 {
+        let start_rva = (start_va - pe.image_base) as u32;
+        if let Some(src_off) = pe.rva_to_offset(start_rva, input.len()) {
+            let avail = input.len().saturating_sub(src_off).min(tmpl_len);
+            raw_bytes[..avail].copy_from_slice(&input[src_off..src_off + avail]);
+        }
+    }
+    Some(StaticTlsTemplate {
+        raw_bytes,
+        size_of_zero_fill,
+        characteristics,
+    })
+}
+
+fn build_gap_patch_blob(input: &[u8], shadow: &[u8]) -> Vec<u8> {
+    let mut patches: Vec<(u32, &[u8])> = Vec::new();
+    let mut i = 0usize;
+    let n = input.len();
+    while i < n {
+        if input[i] == shadow[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < n {
+            if input[i] != shadow[i] {
+                i += 1;
+            } else {
+                let mut eq_run = 0usize;
+                while i + eq_run < n && input[i + eq_run] == shadow[i + eq_run] && eq_run < 16 {
+                    eq_run += 1;
+                }
+                if eq_run >= 16 || i + eq_run >= n {
+                    break;
+                }
+                i += eq_run;
+            }
+        }
+        patches.push((start as u32, &input[start..i]));
+    }
+
+    if patches.is_empty() {
+        return Vec::new();
+    }
+
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&(patches.len() as u32).to_le_bytes());
+    for (off, slice) in patches {
+        blob.extend_from_slice(&off.to_le_bytes());
+        blob.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+        blob.extend_from_slice(slice);
+    }
+    blob
+}
+
+fn apply_gap_patch_blob(restored: &mut [u8], blob: &[u8]) -> Result<(), String> {
+    if blob.len() < 4 {
+        return Err("Truncated ext_meta patch count".to_string());
+    }
+    let count = read_u32_le(blob, 0)? as usize;
+    let mut cur = 4usize;
+    for _ in 0..count {
+        if cur + 8 > blob.len() {
+            return Err("Truncated ext_meta patch header".to_string());
+        }
+        let off = read_u32_le(blob, cur)? as usize;
+        let len = read_u32_le(blob, cur + 4)? as usize;
+        cur += 8;
+        if cur + len > blob.len() {
+            return Err("Truncated ext_meta patch payload".to_string());
+        }
+        if off.saturating_add(len) > restored.len() {
+            return Err("ext_meta patch exceeds original file size".to_string());
+        }
+        restored[off..off + len].copy_from_slice(&blob[cur..cur + len]);
+        cur += len;
+    }
+    Ok(())
+}
+
 pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport), String> {
+    if input.len() > u32::MAX as usize {
+        return Err("Input file exceeds 4 GiB PE32+ limit".to_string());
+    }
     let parsed = ParsedPe64::parse(input)?;
     if (parsed.characteristics & IMAGE_FILE_DLL) != 0 {
-        return Err("DLL packing is not enabled in v1.0; supply a PE32+ executable (.exe)".to_string());
+        return Err("DLL packing is not enabled; supply a PE32+ executable (.exe)".to_string());
+    }
+    if parsed.entry_point_rva == 0 {
+        return Err("Input PE has zero AddressOfEntryPoint".to_string());
     }
     if parsed.data_dirs[DIR_COM_DESCRIPTOR].rva != 0 {
         return Err(".NET CLR assemblies are not supported by native PE32+ section packing".to_string());
@@ -62,7 +184,6 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
     } else {
         0
     };
-    let flags = FLAG_STATIC_META | if opts.encrypt { FLAG_ENCRYPTED } else { 0 };
 
     let sec_align = parsed.section_alignment.max(0x1000);
     let file_align = parsed.file_alignment.max(0x200);
@@ -81,7 +202,11 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
         .sections
         .iter()
         .map(|s| {
-            let span = s.virtual_size.max(s.raw_size).max(1);
+            let span = if s.virtual_size > 0 {
+                s.virtual_size
+            } else {
+                s.raw_size.max(1)
+            };
             align_up_u32(s.virtual_address.saturating_add(span), sec_align)
         })
         .max()
@@ -92,53 +217,100 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
     let kiwip0_vsize = orig_img_end.saturating_sub(kiwip0_va);
     let stub_sec_va = align_up_u32(orig_img_end, sec_align);
 
+    let has_aslr = (parsed.characteristics & IMAGE_FILE_RELOCS_STRIPPED) == 0
+        && parsed.data_dirs[DIR_BASERELOC].rva != 0
+        && parsed.data_dirs[DIR_BASERELOC].size >= 8;
+
+    let static_tls = extract_static_tls_template(&parsed, input);
+    let runtime_overlay = if opts.preserve_overlay {
+        parsed.runtime_overlay_range(input.len())
+    } else {
+        None
+    };
+
     let mut sec_stats = Vec::with_capacity(parsed.sections.len());
-    let mut comp_blobs: Vec<Vec<u8>> = Vec::with_capacity(parsed.sections.len());
+    let mut comp_blobs: Vec<(Vec<u8>, u32, u32, bool)> = Vec::with_capacity(parsed.sections.len());
+
+    let orig_hdr_len = (parsed.size_of_headers as usize).min(input.len());
+    let mut shadow = vec![0u8; input.len()];
+    shadow[..orig_hdr_len].copy_from_slice(&input[..orig_hdr_len]);
 
     for (idx, sec) in parsed.sections.iter().enumerate() {
         let raw_start = sec.raw_offset as usize;
-        let raw_len = sec.raw_size as usize;
-        let slice = if raw_len > 0 && raw_start < input.len() {
-            let end = raw_start.saturating_add(raw_len).min(input.len());
-            &input[raw_start..end]
+        let raw_avail = if sec.raw_size > 0 && raw_start < input.len() {
+            (sec.raw_size as usize).min(input.len() - raw_start)
+        } else {
+            0
+        };
+        let runtime_vsize = if sec.virtual_size > 0 {
+            sec.virtual_size
+        } else {
+            sec.raw_size
+        };
+        let runtime_copy_len = if sec.virtual_size > 0 {
+            raw_avail.min(sec.virtual_size as usize)
+        } else {
+            raw_avail
+        };
+        let slice = if runtime_copy_len > 0 {
+            &input[raw_start..raw_start + runtime_copy_len]
         } else {
             &[]
         };
-
-        let mut comp = if slice.is_empty() {
-            Vec::new()
-        } else {
-            lz4_compress_block(slice)
-        };
-        let orig_ent = shannon_entropy(slice);
-        if opts.encrypt && !comp.is_empty() {
-            apply_stream_mask(&mut comp, section_stream_key(stream_key, idx as u64));
+        if !slice.is_empty() {
+            shadow[raw_start..raw_start + slice.len()].copy_from_slice(slice);
         }
-        let packed_ent = shannon_entropy(&comp);
+
+        let (mut payload, stored_raw) = if slice.is_empty() {
+            (Vec::new(), false)
+        } else {
+            let compressed = lz4_compress_block_with_level(slice, opts.level);
+            if compressed.len() < slice.len() {
+                (compressed, false)
+            } else {
+                (slice.to_vec(), true)
+            }
+        };
+
+        let orig_ent = shannon_entropy(slice);
+        if opts.encrypt && !payload.is_empty() {
+            apply_stream_mask(&mut payload, section_stream_key(stream_key, idx as u64));
+        }
+        let packed_ent = shannon_entropy(&payload);
         let ratio = if slice.is_empty() {
             100.0
         } else {
-            ((comp.len() as f64 / slice.len() as f64) * 1000.0).round() / 10.0
+            ((payload.len() as f64 / slice.len() as f64) * 1000.0).round() / 10.0
         };
 
         sec_stats.push(SectionStat {
             name: sec.name.clone(),
             virtual_address: sec.virtual_address,
-            virtual_size: sec.virtual_size.max(sec.raw_size),
-            raw_size: slice.len() as u32,
-            compressed_size: comp.len() as u32,
+            virtual_size: runtime_vsize,
+            raw_size: runtime_copy_len as u32,
+            compressed_size: payload.len() as u32,
+            stored_raw,
             ratio_pct: ratio,
             win_protect: sec.to_win_protect(),
             orig_entropy: orig_ent,
             packed_entropy: packed_ent,
         });
-        comp_blobs.push(comp);
+        comp_blobs.push((payload, runtime_copy_len as u32, runtime_vsize, stored_raw));
     }
 
-    let orig_hdr_len = (parsed.size_of_headers as usize).min(input.len());
-    let mut orig_hdr_comp = lz4_compress_block(&input[..orig_hdr_len]);
+    let mut orig_hdr_comp = lz4_compress_block_with_level(&input[..orig_hdr_len], opts.level);
     if opts.encrypt {
         apply_stream_mask(&mut orig_hdr_comp, section_stream_key(stream_key, 0xFFFF));
+    }
+
+    let ext_meta_raw = build_gap_patch_blob(input, &shadow);
+    let mut ext_meta_comp = if ext_meta_raw.is_empty() {
+        Vec::new()
+    } else {
+        lz4_compress_block_with_level(&ext_meta_raw, opts.level)
+    };
+    if opts.encrypt && !ext_meta_comp.is_empty() {
+        apply_stream_mask(&mut ext_meta_comp, section_stream_key(stream_key, 0xFFFE));
     }
 
     let sec_table_off = PACK_HEADER_SIZE;
@@ -170,11 +342,18 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
     }
     write_u64_le(&mut stub_sec, ilt_off + STUB_APIS.len() * 8, 0);
 
-    let dummy_reloc_off = align_up_usize(stub_sec.len(), 4);
-    stub_sec.resize(dummy_reloc_off + 12, 0);
-    write_u32_le(&mut stub_sec, dummy_reloc_off, stub_sec_va);
-    write_u32_le(&mut stub_sec, dummy_reloc_off + 4, 12);
-    let dummy_reloc_rva = stub_sec_va + dummy_reloc_off as u32;
+    let outer_reloc_off = align_up_usize(stub_sec.len(), 4);
+    let outer_reloc_size = if has_aslr {
+        if static_tls.is_some() { 16usize } else { 12usize }
+    } else {
+        0usize
+    };
+    stub_sec.resize(outer_reloc_off + outer_reloc_size, 0);
+    let outer_reloc_rva = if outer_reloc_size > 0 {
+        stub_sec_va + outer_reloc_off as u32
+    } else {
+        0
+    };
 
     let stub_code_off = align_up_usize(stub_sec.len(), 16);
     stub_sec.resize(stub_code_off, 0x90);
@@ -196,6 +375,43 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
     }
     write_u64_le(&mut data_sec, STUB_APIS.len() * 8, 0);
 
+    let mut outer_tls_dir_rva = 0u32;
+    let mut outer_tls_idx_rva = 0u32;
+    if let Some(ref tls) = static_tls {
+        let idx_off = align_up_usize(data_sec.len(), 4);
+        data_sec.resize(idx_off + 4, 0);
+        outer_tls_idx_rva = data_sec_va + idx_off as u32;
+
+        let dir_off = align_up_usize(data_sec.len(), 8);
+        data_sec.resize(dir_off + 40, 0);
+        outer_tls_dir_rva = data_sec_va + dir_off as u32;
+
+        let tmpl_off = align_up_usize(data_sec.len(), 16);
+        data_sec.resize(tmpl_off, 0);
+        let tmpl_rva = data_sec_va + tmpl_off as u32;
+        data_sec.extend_from_slice(&tls.raw_bytes);
+        let tmpl_end_rva = tmpl_rva + tls.raw_bytes.len() as u32;
+
+        write_u64_le(&mut data_sec, dir_off, parsed.image_base.wrapping_add(u64::from(tmpl_rva)));
+        write_u64_le(&mut data_sec, dir_off + 8, parsed.image_base.wrapping_add(u64::from(tmpl_end_rva)));
+        write_u64_le(&mut data_sec, dir_off + 16, parsed.image_base.wrapping_add(u64::from(outer_tls_idx_rva)));
+        write_u64_le(&mut data_sec, dir_off + 24, 0);
+        write_u32_le(&mut data_sec, dir_off + 32, tls.size_of_zero_fill);
+        write_u32_le(&mut data_sec, dir_off + 36, tls.characteristics);
+
+        if has_aslr {
+            write_u32_le(&mut stub_sec, outer_reloc_off, data_sec_va);
+            write_u32_le(&mut stub_sec, outer_reloc_off + 4, 16);
+            write_u16_le(&mut stub_sec, outer_reloc_off + 8, 0xA000 | (dir_off as u16));
+            write_u16_le(&mut stub_sec, outer_reloc_off + 10, 0xA000 | ((dir_off + 8) as u16));
+            write_u16_le(&mut stub_sec, outer_reloc_off + 12, 0xA000 | ((dir_off + 16) as u16));
+            write_u16_le(&mut stub_sec, outer_reloc_off + 14, 0);
+        }
+    } else if has_aslr {
+        write_u32_le(&mut stub_sec, outer_reloc_off, stub_sec_va);
+        write_u32_le(&mut stub_sec, outer_reloc_off + 4, 12);
+    }
+
     write_u32_le(&mut stub_sec, imp_dir_off, stub_sec_va + ilt_off as u32);
     write_u32_le(&mut stub_sec, imp_dir_off + 4, 0);
     write_u32_le(&mut stub_sec, imp_dir_off + 8, 0);
@@ -207,7 +423,19 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
     let orig_hdr_rva = data_sec_va + orig_hdr_data_off as u32;
     data_sec.extend_from_slice(&orig_hdr_comp);
 
-    for (idx, (sec, blob)) in parsed.sections.iter().zip(comp_blobs.iter()).enumerate() {
+    let ext_meta_rva = if !ext_meta_comp.is_empty() {
+        let ext_off = align_up_usize(data_sec.len(), 8);
+        data_sec.resize(ext_off, 0);
+        let rva = data_sec_va + ext_off as u32;
+        data_sec.extend_from_slice(&ext_meta_comp);
+        rva
+    } else {
+        0
+    };
+
+    for (idx, (sec, (blob, runtime_copy_len, runtime_vsize, stored_raw))) in
+        parsed.sections.iter().zip(comp_blobs.iter()).enumerate()
+    {
         let comp_off = align_up_usize(data_sec.len(), 8);
         data_sec.resize(comp_off, 0);
         let comp_rva = if blob.is_empty() {
@@ -218,14 +446,15 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
             rva
         };
 
+        let prot_field = (sec.to_win_protect() & SEC_PROT_MASK)
+            | if *stored_raw { SEC_FLAG_STORED } else { 0 };
         let d_off = sec_table_off + idx * SEC_DESC_SIZE;
-        let unpacked_len = (sec.raw_size as usize).min(input.len().saturating_sub(sec.raw_offset as usize)) as u32;
         write_u32_le(&mut stub_sec, d_off, sec.virtual_address);
-        write_u32_le(&mut stub_sec, d_off + 4, unpacked_len);
+        write_u32_le(&mut stub_sec, d_off + 4, *runtime_copy_len);
         write_u32_le(&mut stub_sec, d_off + 8, comp_rva);
         write_u32_le(&mut stub_sec, d_off + 12, blob.len() as u32);
-        write_u32_le(&mut stub_sec, d_off + 16, sec.virtual_size.max(sec.raw_size));
-        write_u32_le(&mut stub_sec, d_off + 20, sec.to_win_protect());
+        write_u32_le(&mut stub_sec, d_off + 16, *runtime_vsize);
+        write_u32_le(&mut stub_sec, d_off + 20, prot_field);
         write_u32_le(&mut stub_sec, d_off + 24, sec.raw_offset);
         write_u32_le(&mut stub_sec, d_off + 28, sec.raw_size);
     }
@@ -233,6 +462,32 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
     let data_sec_vsize = data_sec.len() as u32;
     let data_sec_raw_size = align_up_usize(data_sec.len(), file_align as usize);
     data_sec.resize(data_sec_raw_size, 0);
+
+    let rsrc_sec_va = align_up_u32(data_sec_va.saturating_add(data_sec_vsize.max(1)), sec_align);
+    let rsrc_sec_raw = if opts.keep_resources {
+        build_preserved_rsrc_section(&parsed, input, rsrc_sec_va)
+    } else {
+        None
+    };
+
+    let has_rsrc = rsrc_sec_raw.is_some();
+    let overlay_bytes = runtime_overlay.map(|(s, e)| e - s).unwrap_or(0);
+    let mut flags = FLAG_STATIC_META;
+    if opts.encrypt {
+        flags |= FLAG_ENCRYPTED;
+    }
+    if !ext_meta_comp.is_empty() {
+        flags |= FLAG_HAS_EXT_META;
+    }
+    if has_rsrc {
+        flags |= FLAG_KEEP_RESOURCES;
+    }
+    if overlay_bytes > 0 {
+        flags |= FLAG_OVERLAY_APPENDED;
+    }
+    if opts.level == CompressionLevel::Hc {
+        flags |= FLAG_LZ4_HC;
+    }
 
     stub_sec[0..8].copy_from_slice(&PACK_MAGIC);
     write_u32_le(&mut stub_sec, 8, flags);
@@ -254,8 +509,24 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
     stub_sec[80..112].copy_from_slice(&orig_blake3_bytes);
     write_u32_le(&mut stub_sec, 112, stub_entry_rva);
     write_u32_le(&mut stub_sec, 116, stub_code_size);
+    write_u32_le(&mut stub_sec, 120, ext_meta_rva);
+    write_u32_le(&mut stub_sec, 124, ext_meta_comp.len() as u32);
+    write_u32_le(&mut stub_sec, 128, outer_tls_idx_rva);
+    write_u32_le(&mut stub_sec, 132, ext_meta_raw.len() as u32);
+    write_u32_le(&mut stub_sec, 136, overlay_bytes as u32);
+    write_u32_le(&mut stub_sec, 140, 0);
 
-    let out_hdr_size = align_up_usize(parsed.section_table_offset + 3 * 40, file_align as usize);
+    let out_sec_count: u16 = if has_rsrc { 4 } else { 3 };
+    let out_hdr_size = align_up_usize(
+        parsed.section_table_offset + usize::from(out_sec_count) * 40,
+        file_align as usize,
+    );
+    if out_hdr_size > kiwip0_va as usize {
+        return Err(format!(
+            "Output PE headers (0x{out_hdr_size:x}) overlap first section RVA (0x{kiwip0_va:x})"
+        ));
+    }
+
     let mut out = vec![0u8; out_hdr_size];
     let copy_hdr_len = parsed.section_table_offset.min(input.len()).min(out.len());
     out[..copy_hdr_len].copy_from_slice(&input[..copy_hdr_len]);
@@ -265,52 +536,81 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
     let data_raw_off = out.len();
     out.extend_from_slice(&data_sec);
 
-    let final_image_size = align_up_u32(data_sec_va.saturating_add(data_sec_vsize.max(1)), sec_align);
+    let (rsrc_vsize, rsrc_raw_size, rsrc_raw_off, final_image_size) =
+        if let Some(mut rsrc_bytes) = rsrc_sec_raw {
+            let vsize = rsrc_bytes.len() as u32;
+            let raw_sz = align_up_usize(rsrc_bytes.len(), file_align as usize);
+            rsrc_bytes.resize(raw_sz, 0);
+            let raw_off = out.len();
+            out.extend_from_slice(&rsrc_bytes);
+            let img_end = align_up_u32(rsrc_sec_va.saturating_add(vsize.max(1)), sec_align);
+            (vsize, raw_sz, raw_off, img_end)
+        } else {
+            let img_end = align_up_u32(data_sec_va.saturating_add(data_sec_vsize.max(1)), sec_align);
+            (0, 0, 0, img_end)
+        };
 
-    write_u16_le(&mut out, parsed.coff_offset + 2, 3);
+    if let Some((ov_start, ov_end)) = runtime_overlay {
+        out.extend_from_slice(&input[ov_start..ov_end]);
+    }
+
+    write_u16_le(&mut out, parsed.coff_offset + 2, out_sec_count);
+    write_u32_le(&mut out, parsed.coff_offset + 8, 0);
+    write_u32_le(&mut out, parsed.coff_offset + 12, 0);
     write_u32_le(&mut out, parsed.optional_offset + 4, stub_sec_raw_size as u32);
-    write_u32_le(&mut out, parsed.optional_offset + 8, data_sec_raw_size as u32);
+    write_u32_le(
+        &mut out,
+        parsed.optional_offset + 8,
+        (data_sec_raw_size + rsrc_raw_size) as u32,
+    );
     write_u32_le(&mut out, parsed.optional_offset + 12, kiwip0_vsize);
     write_u32_le(&mut out, parsed.optional_offset + 16, stub_entry_rva);
     write_u32_le(&mut out, parsed.optional_offset + 20, stub_sec_va);
     write_u32_le(&mut out, parsed.optional_offset + 56, final_image_size);
     write_u32_le(&mut out, parsed.optional_offset + 60, out_hdr_size as u32);
 
-    let clean_dll_chars = (parsed.dll_characteristics & !0x4000) | 0x0040 | 0x0100;
+    let mut clean_dll_chars = parsed.dll_characteristics
+        & !(IMAGE_DLLCHARACTERISTICS_GUARD_CF | IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY);
+    clean_dll_chars |= IMAGE_DLLCHARACTERISTICS_NX_COMPAT;
+    if has_aslr {
+        clean_dll_chars |= IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
+    } else {
+        clean_dll_chars &= !IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
+    }
     write_u16_le(&mut out, parsed.optional_offset + 70, clean_dll_chars);
 
-    let clear_dirs = [
-        DIR_EXPORT,
+    let set_dir = |buf: &mut [u8], dir_idx: usize, rva: u32, size: u32| {
+        if dir_idx < parsed.num_rva_and_sizes {
+            let off = parsed.data_dirs_offset + dir_idx * 8;
+            write_u32_le(buf, off, rva);
+            write_u32_le(buf, off + 4, size);
+        }
+    };
+
+    for d in [
         DIR_RESOURCE,
         DIR_SECURITY,
         DIR_DEBUG,
         DIR_TLS,
         DIR_LOAD_CONFIG,
         DIR_BOUND_IMPORT,
-        DIR_DELAY_IMPORT,
         DIR_COM_DESCRIPTOR,
-    ];
-    for d in clear_dirs {
-        let off = parsed.data_dirs_offset + d * 8;
-        write_u32_le(&mut out, off, 0);
-        write_u32_le(&mut out, off + 4, 0);
+    ] {
+        set_dir(&mut out, d, 0, 0);
     }
 
-    let imp_off = parsed.data_dirs_offset + DIR_IMPORT * 8;
-    write_u32_le(&mut out, imp_off, stub_sec_va + imp_dir_off as u32);
-    write_u32_le(&mut out, imp_off + 4, imp_dir_size as u32);
-
-    let iat_off = parsed.data_dirs_offset + DIR_IAT * 8;
-    write_u32_le(&mut out, iat_off, stub_iat_rva);
-    write_u32_le(&mut out, iat_off + 4, stub_iat_size as u32);
-
-    let rel_off = parsed.data_dirs_offset + DIR_BASERELOC * 8;
-    write_u32_le(&mut out, rel_off, dummy_reloc_rva);
-    write_u32_le(&mut out, rel_off + 4, 12);
-
-    let exc_off = parsed.data_dirs_offset + DIR_EXCEPTION * 8;
-    write_u32_le(&mut out, exc_off, parsed.data_dirs[DIR_EXCEPTION].rva);
-    write_u32_le(&mut out, exc_off + 4, parsed.data_dirs[DIR_EXCEPTION].size);
+    set_dir(&mut out, DIR_EXPORT, parsed.data_dirs[DIR_EXPORT].rva, parsed.data_dirs[DIR_EXPORT].size);
+    set_dir(&mut out, DIR_IMPORT, stub_sec_va + imp_dir_off as u32, imp_dir_size as u32);
+    set_dir(&mut out, DIR_IAT, stub_iat_rva, stub_iat_size as u32);
+    set_dir(&mut out, DIR_BASERELOC, outer_reloc_rva, outer_reloc_size as u32);
+    set_dir(&mut out, DIR_EXCEPTION, parsed.data_dirs[DIR_EXCEPTION].rva, parsed.data_dirs[DIR_EXCEPTION].size);
+    set_dir(&mut out, DIR_DELAY_IMPORT, parsed.data_dirs[DIR_DELAY_IMPORT].rva, parsed.data_dirs[DIR_DELAY_IMPORT].size);
+    if has_rsrc {
+        set_dir(&mut out, DIR_RESOURCE, rsrc_sec_va, rsrc_vsize);
+    }
+    if outer_tls_dir_rva != 0 {
+        set_dir(&mut out, DIR_TLS, outer_tls_dir_rva, 40);
+    }
 
     write_section_hdr(
         &mut out,
@@ -343,6 +643,50 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
         IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
     );
 
+    let mut output_sections = vec![
+        OutputSectionLayout {
+            name: ".kiwip0".to_string(),
+            virtual_address: kiwip0_va,
+            virtual_size: kiwip0_vsize,
+            raw_size: 0,
+            perm: "RW-".to_string(),
+        },
+        OutputSectionLayout {
+            name: ".kiwip1".to_string(),
+            virtual_address: stub_sec_va,
+            virtual_size: stub_sec_vsize,
+            raw_size: stub_sec_raw_size as u32,
+            perm: "R-X".to_string(),
+        },
+        OutputSectionLayout {
+            name: ".kiwipd".to_string(),
+            virtual_address: data_sec_va,
+            virtual_size: data_sec_vsize,
+            raw_size: data_sec_raw_size as u32,
+            perm: "RW-".to_string(),
+        },
+    ];
+
+    if has_rsrc {
+        write_section_hdr(
+            &mut out,
+            parsed.section_table_offset + 120,
+            b".kiwipr\0",
+            rsrc_vsize,
+            rsrc_sec_va,
+            rsrc_raw_size as u32,
+            rsrc_raw_off as u32,
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+        );
+        output_sections.push(OutputSectionLayout {
+            name: ".kiwipr".to_string(),
+            virtual_address: rsrc_sec_va,
+            virtual_size: rsrc_vsize,
+            raw_size: rsrc_raw_size as u32,
+            perm: "R--".to_string(),
+        });
+    }
+
     let checksum = compute_pe_checksum(&out, parsed.checksum_offset);
     write_u32_le(&mut out, parsed.checksum_offset, checksum);
 
@@ -366,6 +710,7 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
         packed_size: out.len(),
         ratio_pct,
         encrypted: opts.encrypt,
+        compression_level: opts.level,
         stream_key,
         original_oep_rva: parsed.entry_point_rva,
         stub_entry_rva,
@@ -373,7 +718,14 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
         original_blake3: hex_encode(&orig_blake3_bytes),
         packed_blake3: blake3_hex(&out),
         packed_sha256: sha256_hex(&out),
+        aslr_enabled: has_aslr,
+        resources_preserved: has_rsrc,
+        resource_bytes: rsrc_vsize as usize,
+        static_tls_bridged: outer_tls_dir_rva != 0,
+        overlay_preserved: overlay_bytes > 0,
+        overlay_bytes,
         sections: sec_stats,
+        output_sections,
         pe_lens_score,
         pe_lens_verdict,
         checksum_valid,
@@ -418,6 +770,10 @@ struct ParsedPackMeta {
     orig_blake3: [u8; 32],
     stub_entry_rva: u32,
     stub_code_size: u32,
+    ext_meta_rva: u32,
+    ext_meta_comp_size: u32,
+    ext_meta_raw_size: u32,
+    overlay_size: u32,
     records: Vec<PackedSectionRecord>,
 }
 
@@ -429,7 +785,7 @@ fn parse_pack_meta(packed: &[u8]) -> Result<(ParsedPe64, ParsedPackMeta), String
         .find(|s| s.name == ".kiwip1")
         .ok_or("Not a kiwi-pack binary: missing .kiwip1 section")?;
     let hdr_off = stub_sec.raw_offset as usize;
-    if hdr_off + PACK_HEADER_SIZE > packed.len() {
+    if hdr_off + 128 > packed.len() {
         return Err("Truncated KIWIPK01 header".to_string());
     }
     if packed[hdr_off..hdr_off + 8] != PACK_MAGIC {
@@ -451,6 +807,25 @@ fn parse_pack_meta(packed: &[u8]) -> Result<(ParsedPe64, ParsedPackMeta), String
     let stub_entry_rva = read_u32_le(packed, hdr_off + 112)?;
     let stub_code_size = read_u32_le(packed, hdr_off + 116)?;
 
+    let (ext_meta_rva, ext_meta_comp_size, ext_meta_raw_size, overlay_size) =
+        if (flags & FLAG_HAS_EXT_META) != 0 || hdr_off + PACK_HEADER_SIZE <= packed.len() {
+            let rva = read_u32_le(packed, hdr_off + 120).unwrap_or(0);
+            let csz = read_u32_le(packed, hdr_off + 124).unwrap_or(0);
+            let rsz = if hdr_off + 136 <= packed.len() {
+                read_u32_le(packed, hdr_off + 132).unwrap_or(0)
+            } else {
+                0
+            };
+            let ov = if hdr_off + 140 <= packed.len() {
+                read_u32_le(packed, hdr_off + 136).unwrap_or(0)
+            } else {
+                0
+            };
+            (rva, csz, rsz, ov)
+        } else {
+            (0, 0, 0, 0)
+        };
+
     let sec_table_off = pe
         .rva_to_offset(sec_table_rva, packed.len())
         .ok_or("Invalid section table RVA in KIWIPK01 header")?;
@@ -461,13 +836,15 @@ fn parse_pack_meta(packed: &[u8]) -> Result<(ParsedPe64, ParsedPackMeta), String
     let mut records = Vec::with_capacity(section_count as usize);
     for i in 0..(section_count as usize) {
         let d = sec_table_off + i * SEC_DESC_SIZE;
+        let raw_prot = read_u32_le(packed, d + 20)?;
         records.push(PackedSectionRecord {
             dest_rva: read_u32_le(packed, d)?,
             unpacked_size: read_u32_le(packed, d + 4)?,
             comp_rva: read_u32_le(packed, d + 8)?,
             comp_size: read_u32_le(packed, d + 12)?,
             virtual_size: read_u32_le(packed, d + 16)?,
-            win_protect: read_u32_le(packed, d + 20)?,
+            win_protect: raw_prot & SEC_PROT_MASK,
+            stored_raw: (raw_prot & SEC_FLAG_STORED) != 0,
             orig_raw_offset: read_u32_le(packed, d + 24)?,
             orig_raw_size: read_u32_le(packed, d + 28)?,
         });
@@ -488,6 +865,10 @@ fn parse_pack_meta(packed: &[u8]) -> Result<(ParsedPe64, ParsedPackMeta), String
             orig_blake3,
             stub_entry_rva,
             stub_code_size,
+            ext_meta_rva,
+            ext_meta_comp_size,
+            ext_meta_raw_size,
+            overlay_size,
             records,
         },
     ))
@@ -501,6 +882,9 @@ pub fn inspect_packed(packed: &[u8]) -> Result<PackInfo, String> {
         magic: String::from_utf8_lossy(&PACK_MAGIC).into_owned(),
         flags: meta.flags,
         encrypted: (meta.flags & FLAG_ENCRYPTED) != 0,
+        lz4_hc: (meta.flags & FLAG_LZ4_HC) != 0,
+        resources_preserved: (meta.flags & FLAG_KEEP_RESOURCES) != 0,
+        overlay_appended: (meta.flags & FLAG_OVERLAY_APPENDED) != 0,
         section_count: meta.section_count,
         orig_oep_rva: meta.orig_oep_rva,
         stub_entry_rva: meta.stub_entry_rva,
@@ -508,6 +892,7 @@ pub fn inspect_packed(packed: &[u8]) -> Result<PackInfo, String> {
         orig_image_base: meta.orig_image_base,
         orig_file_size: meta.orig_file_size,
         packed_file_size: packed.len(),
+        overlay_size: meta.overlay_size,
         ratio_pct,
         orig_blake3: hex_encode(&meta.orig_blake3),
         sections: meta.records,
@@ -549,12 +934,35 @@ pub fn unpack_pe(packed: &[u8]) -> Result<(Vec<u8>, UnpackReport), String> {
         if encrypted {
             apply_stream_mask(&mut comp, section_stream_key(meta.stream_key, idx as u64));
         }
-        let unpacked = lz4_decompress_block(&comp, rec.unpacked_size as usize)?;
+        let unpacked = if rec.stored_raw {
+            if comp.len() != rec.unpacked_size as usize {
+                return Err(format!("Stored section {idx} length mismatch"));
+            }
+            comp
+        } else {
+            lz4_decompress_block(&comp, rec.unpacked_size as usize)?
+        };
         let dst_off = rec.orig_raw_offset as usize;
         if dst_off.saturating_add(unpacked.len()) > restored.len() {
             return Err(format!("Section {idx} exceeds original file size"));
         }
         restored[dst_off..dst_off + unpacked.len()].copy_from_slice(&unpacked);
+    }
+
+    if (meta.flags & FLAG_HAS_EXT_META) != 0 && meta.ext_meta_comp_size > 0 {
+        let ext_off = pe
+            .rva_to_offset(meta.ext_meta_rva, packed.len())
+            .ok_or("Invalid ext_meta_rva")?;
+        let ext_end = ext_off.saturating_add(meta.ext_meta_comp_size as usize);
+        if ext_end > packed.len() {
+            return Err("Truncated ext_meta payload".to_string());
+        }
+        let mut ext_comp = packed[ext_off..ext_end].to_vec();
+        if encrypted {
+            apply_stream_mask(&mut ext_comp, section_stream_key(meta.stream_key, 0xFFFE));
+        }
+        let ext_raw = lz4_decompress_block(&ext_comp, meta.ext_meta_raw_size as usize)?;
+        apply_gap_patch_blob(&mut restored, &ext_raw)?;
     }
 
     let got_blake3 = *blake3::hash(&restored).as_bytes();
@@ -566,11 +974,12 @@ pub fn unpack_pe(packed: &[u8]) -> Result<(Vec<u8>, UnpackReport), String> {
         ));
     }
 
+    let restored_size = restored.len();
     Ok((
-        restored.clone(),
+        restored,
         UnpackReport {
             packed_size: packed.len(),
-            restored_size: restored.len(),
+            restored_size,
             blake3: hex_encode(&got_blake3),
             integrity_verified: true,
         },

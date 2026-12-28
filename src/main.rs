@@ -5,9 +5,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::process;
 
+use kiwi_pack::diff::diff_pe_bytes;
 use kiwi_pack::html_report::render_pack_report_html;
 use kiwi_pack::packer::{inspect_packed, pack_pe, unpack_pe, verify_packed};
-use kiwi_pack::PackOptions;
+use kiwi_pack::{CompressionLevel, PackOptions};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -23,6 +24,7 @@ fn main() {
         "unpack" => cmd_unpack(&args[1..]),
         "info" => cmd_info(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
+        "diff" => cmd_diff(&args[1..]),
         other => {
             eprintln!("unknown subcommand: {other}");
             print_help();
@@ -36,17 +38,31 @@ fn print_help() {
         "kiwi-pack {} - Transparent W^X PE32+ executable compressor and static unpacker
 
 USAGE:
-  kiwi-pack pack <in.exe> --out <packed.exe> [--encrypt] [--seed N] [--report report.html] [--json]
+  kiwi-pack pack <in.exe> --out <packed.exe> [--level fast|hc] [--encrypt] [--seed N]
+                 [--no-resources] [--no-overlay] [--no-expand] [--force] [--verify]
+                 [--report report.html] [--json]
   kiwi-pack unpack <packed.exe> --out <restored.exe> [--json]
   kiwi-pack info <packed.exe> [--json]
-  kiwi-pack verify <packed.exe>",
+  kiwi-pack verify <packed.exe> [--json]
+  kiwi-pack diff <orig.exe> <packed.exe> [--json]",
         env!("CARGO_PKG_VERSION")
     );
 }
 
+fn require_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> &'a str {
+    *i += 1;
+    match args.get(*i) {
+        Some(v) => v.as_str(),
+        None => {
+            eprintln!("error: missing value for {flag}");
+            process::exit(2);
+        }
+    }
+}
+
 fn cmd_pack(args: &[String]) {
     let Some(input) = args.first().map(PathBuf::from) else {
-        eprintln!("usage: kiwi-pack pack <in.exe> --out <packed.exe> [--encrypt] [--seed N] [--report report.html] [--json]");
+        eprintln!("usage: kiwi-pack pack <in.exe> --out <packed.exe> [options]");
         process::exit(2);
     };
 
@@ -54,26 +70,56 @@ fn cmd_pack(args: &[String]) {
     let mut report_html: Option<PathBuf> = None;
     let mut encrypt = false;
     let mut seed: Option<u64> = None;
+    let mut level = CompressionLevel::Hc;
+    let mut keep_resources = true;
+    let mut preserve_overlay = true;
+    let mut allow_expansion = true;
+    let mut verify_after = false;
     let mut as_json = false;
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--out" | "-o" => {
-                i += 1;
-                out_path = args.get(i).map(PathBuf::from);
+                out_path = Some(PathBuf::from(require_arg(args, &mut i, "--out")));
             }
             "--report" => {
-                i += 1;
-                report_html = args.get(i).map(PathBuf::from);
+                report_html = Some(PathBuf::from(require_arg(args, &mut i, "--report")));
+            }
+            "--level" => {
+                let raw = require_arg(args, &mut i, "--level");
+                level = match raw {
+                    "fast" => CompressionLevel::Fast,
+                    "hc" => CompressionLevel::Hc,
+                    other => {
+                        eprintln!("error: invalid --level '{other}' (expected 'fast' or 'hc')");
+                        process::exit(2);
+                    }
+                };
             }
             "--encrypt" => encrypt = true,
             "--seed" => {
-                i += 1;
-                seed = args.get(i).and_then(|s| parse_u64(s));
+                let raw = require_arg(args, &mut i, "--seed");
+                match parse_u64(raw) {
+                    Some(v) => seed = Some(v),
+                    None => {
+                        eprintln!("error: invalid --seed value '{raw}'");
+                        process::exit(2);
+                    }
+                }
             }
+            "--keep-resources" => keep_resources = true,
+            "--no-resources" => keep_resources = false,
+            "--keep-overlay" => preserve_overlay = true,
+            "--no-overlay" => preserve_overlay = false,
+            "--no-expand" => allow_expansion = false,
+            "--force" => allow_expansion = true,
+            "--verify" => verify_after = true,
             "--json" => as_json = true,
-            _ => {}
+            unknown => {
+                eprintln!("error: unknown flag '{unknown}'");
+                process::exit(2);
+            }
         }
         i += 1;
     }
@@ -97,11 +143,20 @@ fn cmd_pack(args: &[String]) {
     let opts = PackOptions {
         encrypt,
         seed,
-        allow_expansion: true,
+        allow_expansion,
+        level,
+        keep_resources,
+        preserve_overlay,
     };
 
     match pack_pe(&bytes, &opts) {
         Ok((packed, report)) => {
+            if verify_after {
+                if let Err(err) = verify_packed(&packed) {
+                    eprintln!("error: post-pack verification failed: {err}");
+                    process::exit(1);
+                }
+            }
             if let Err(err) = fs::write(&out_path, &packed) {
                 eprintln!("failed writing {}: {err}", out_path.display());
                 process::exit(1);
@@ -122,15 +177,34 @@ fn cmd_pack(args: &[String]) {
                     serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
                 );
             } else {
+                let sec_names = report
+                    .output_sections
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("/");
                 println!("Packed {} -> {}", input.display(), out_path.display());
                 println!(
-                    "Size    : {} -> {} bytes ({:.1}%)",
-                    report.original_size, report.packed_size, report.ratio_pct
+                    "Size    : {} -> {} bytes ({:.1}%, level={:?}, encrypt={})",
+                    report.original_size,
+                    report.packed_size,
+                    report.ratio_pct,
+                    report.compression_level,
+                    report.encrypted
                 );
                 println!(
-                    "Stub    : OEP 0x{:08x} -> Stub 0x{:08x} ({} B, W^X .kiwip0/.kiwip1/.kiwipd)",
+                    "Stub    : OEP 0x{:08x} -> Stub 0x{:08x} ({} B, W^X {sec_names})",
                     report.original_oep_rva, report.stub_entry_rva, report.stub_code_size
                 );
+                if let (Some(score), Some(verdict)) = (&report.pe_lens_score, &report.pe_lens_verdict) {
+                    println!(
+                        "Checks  : pe-lens={score}/100 ({verdict}) checksum={} rsrc={} tls={} overlay={}B",
+                        report.checksum_valid,
+                        report.resources_preserved,
+                        report.static_tls_bridged,
+                        report.overlay_bytes
+                    );
+                }
                 println!("BLAKE3  : orig={} packed={}", report.original_blake3, report.packed_blake3);
             }
         }
@@ -152,11 +226,13 @@ fn cmd_unpack(args: &[String]) {
     while i < args.len() {
         match args[i].as_str() {
             "--out" | "-o" => {
-                i += 1;
-                out_path = args.get(i).map(PathBuf::from);
+                out_path = Some(PathBuf::from(require_arg(args, &mut i, "--out")));
             }
             "--json" => as_json = true,
-            _ => {}
+            unknown => {
+                eprintln!("error: unknown flag '{unknown}'");
+                process::exit(2);
+            }
         }
         i += 1;
     }
@@ -199,7 +275,16 @@ fn cmd_info(args: &[String]) {
         eprintln!("usage: kiwi-pack info <packed.exe> [--json]");
         process::exit(2);
     };
-    let as_json = args.iter().any(|a| a == "--json");
+    let mut as_json = false;
+    for flag in &args[1..] {
+        match flag.as_str() {
+            "--json" => as_json = true,
+            unknown => {
+                eprintln!("error: unknown flag '{unknown}'");
+                process::exit(2);
+            }
+        }
+    }
     let bytes = match fs::read(&input) {
         Ok(b) => b,
         Err(err) => {
@@ -216,8 +301,14 @@ fn cmd_info(args: &[String]) {
                 );
             } else {
                 println!(
-                    "Magic={} Encrypted={} Sections={} Stub={}B",
-                    info.magic, info.encrypted, info.section_count, info.stub_code_size
+                    "Magic={} Encrypted={} LZ4HC={} Resources={} Overlay={}B Sections={} Stub={}B",
+                    info.magic,
+                    info.encrypted,
+                    info.lz4_hc,
+                    info.resources_preserved,
+                    info.overlay_size,
+                    info.section_count,
+                    info.stub_code_size
                 );
                 println!(
                     "OEP=0x{:08x} StubEP=0x{:08x} OrigBase=0x{:016x}",
@@ -238,9 +329,19 @@ fn cmd_info(args: &[String]) {
 
 fn cmd_verify(args: &[String]) {
     let Some(input) = args.first().map(PathBuf::from) else {
-        eprintln!("usage: kiwi-pack verify <packed.exe>");
+        eprintln!("usage: kiwi-pack verify <packed.exe> [--json]");
         process::exit(2);
     };
+    let mut as_json = false;
+    for flag in &args[1..] {
+        match flag.as_str() {
+            "--json" => as_json = true,
+            unknown => {
+                eprintln!("error: unknown flag '{unknown}'");
+                process::exit(2);
+            }
+        }
+    }
     let bytes = match fs::read(&input) {
         Ok(b) => b,
         Err(err) => {
@@ -249,12 +350,104 @@ fn cmd_verify(args: &[String]) {
         }
     };
     match verify_packed(&bytes) {
-        Ok(rep) => println!(
-            "OK: integrity verified ({} -> {} bytes, BLAKE3={})",
-            rep.packed_size, rep.restored_size, rep.blake3
-        ),
+        Ok(rep) => {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                println!(
+                    "OK: integrity verified ({} -> {} bytes, BLAKE3={})",
+                    rep.packed_size, rep.restored_size, rep.blake3
+                );
+            }
+        }
         Err(err) => {
             eprintln!("FAIL: {err}");
+            process::exit(1);
+        }
+    }
+}
+
+fn cmd_diff(args: &[String]) {
+    if args.len() < 2 {
+        eprintln!("usage: kiwi-pack diff <orig.exe> <packed.exe> [--json]");
+        process::exit(2);
+    }
+    let orig_path = PathBuf::from(&args[0]);
+    let packed_path = PathBuf::from(&args[1]);
+    let mut as_json = false;
+    for flag in &args[2..] {
+        match flag.as_str() {
+            "--json" => as_json = true,
+            unknown => {
+                eprintln!("error: unknown flag '{unknown}'");
+                process::exit(2);
+            }
+        }
+    }
+
+    let orig = match fs::read(&orig_path) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("failed reading {}: {err}", orig_path.display());
+            process::exit(1);
+        }
+    };
+    let packed = match fs::read(&packed_path) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("failed reading {}: {err}", packed_path.display());
+            process::exit(1);
+        }
+    };
+
+    match diff_pe_bytes(&orig, &packed) {
+        Ok(rep) => {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                println!(
+                    "Size      : {} -> {} bytes ({:+} B, {:.1}%)",
+                    rep.original_size, rep.packed_size, rep.delta_bytes, rep.ratio_pct
+                );
+                println!(
+                    "Entropy   : {:.3} -> {:.3}",
+                    rep.orig_entropy, rep.packed_entropy
+                );
+                println!(
+                    "EntryPoint: 0x{:08x} -> 0x{:08x}",
+                    rep.orig_oep_rva, rep.packed_ep_rva
+                );
+                println!(
+                    "Sections  : {} -> {}  Overlay: {} B -> {} B",
+                    rep.orig_sections.len(),
+                    rep.packed_sections.len(),
+                    rep.orig_overlay_bytes,
+                    rep.packed_overlay_bytes
+                );
+                if let (Some(os), Some(ov), Some(ps), Some(pv)) = (
+                    rep.orig_pe_lens_score,
+                    &rep.orig_pe_lens_verdict,
+                    rep.packed_pe_lens_score,
+                    &rep.packed_pe_lens_verdict,
+                ) {
+                    println!("pe-lens   : {os}/100 ({ov}) -> {ps}/100 ({pv})");
+                }
+                for d in &rep.directories {
+                    println!(
+                        "  {:<13} orig=0x{:08x} ({} B) -> packed=0x{:08x} ({} B)",
+                        d.name, d.orig_rva, d.orig_size, d.packed_rva, d.packed_size
+                    );
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
             process::exit(1);
         }
     }

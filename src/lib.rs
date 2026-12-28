@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
 pub mod compress;
+pub mod diff;
 pub mod html_report;
 pub mod packer;
 pub mod pe;
+pub mod resources;
 pub mod stub;
 pub mod x64_asm;
 
@@ -12,12 +14,29 @@ use serde::{Deserialize, Serialize};
 pub const PACK_MAGIC: [u8; 8] = *b"KIWIPK01";
 pub const FLAG_ENCRYPTED: u32 = 1 << 0;
 pub const FLAG_STATIC_META: u32 = 1 << 1;
+pub const FLAG_HAS_EXT_META: u32 = 1 << 2;
+pub const FLAG_KEEP_RESOURCES: u32 = 1 << 3;
+pub const FLAG_OVERLAY_APPENDED: u32 = 1 << 4;
+pub const FLAG_LZ4_HC: u32 = 1 << 5;
+
+pub const SEC_FLAG_STORED: u32 = 0x8000_0000;
+pub const SEC_PROT_MASK: u32 = 0x00FF_FFFF;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompressionLevel {
+    Fast,
+    Hc,
+}
 
 #[derive(Debug, Clone)]
 pub struct PackOptions {
     pub encrypt: bool,
     pub seed: Option<u64>,
     pub allow_expansion: bool,
+    pub level: CompressionLevel,
+    pub keep_resources: bool,
+    pub preserve_overlay: bool,
 }
 
 impl Default for PackOptions {
@@ -26,6 +45,9 @@ impl Default for PackOptions {
             encrypt: false,
             seed: None,
             allow_expansion: true,
+            level: CompressionLevel::Hc,
+            keep_resources: true,
+            preserve_overlay: true,
         }
     }
 }
@@ -37,10 +59,20 @@ pub struct SectionStat {
     pub virtual_size: u32,
     pub raw_size: u32,
     pub compressed_size: u32,
+    pub stored_raw: bool,
     pub ratio_pct: f64,
     pub win_protect: u32,
     pub orig_entropy: f64,
     pub packed_entropy: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutputSectionLayout {
+    pub name: String,
+    pub virtual_address: u32,
+    pub virtual_size: u32,
+    pub raw_size: u32,
+    pub perm: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +81,7 @@ pub struct PackReport {
     pub packed_size: usize,
     pub ratio_pct: f64,
     pub encrypted: bool,
+    pub compression_level: CompressionLevel,
     pub stream_key: u64,
     pub original_oep_rva: u32,
     pub stub_entry_rva: u32,
@@ -56,7 +89,14 @@ pub struct PackReport {
     pub original_blake3: String,
     pub packed_blake3: String,
     pub packed_sha256: String,
+    pub aslr_enabled: bool,
+    pub resources_preserved: bool,
+    pub resource_bytes: usize,
+    pub static_tls_bridged: bool,
+    pub overlay_preserved: bool,
+    pub overlay_bytes: usize,
     pub sections: Vec<SectionStat>,
+    pub output_sections: Vec<OutputSectionLayout>,
     pub pe_lens_score: Option<u8>,
     pub pe_lens_verdict: Option<String>,
     pub checksum_valid: bool,
@@ -67,6 +107,9 @@ pub struct PackInfo {
     pub magic: String,
     pub flags: u32,
     pub encrypted: bool,
+    pub lz4_hc: bool,
+    pub resources_preserved: bool,
+    pub overlay_appended: bool,
     pub section_count: u32,
     pub orig_oep_rva: u32,
     pub stub_entry_rva: u32,
@@ -74,6 +117,7 @@ pub struct PackInfo {
     pub orig_image_base: u64,
     pub orig_file_size: u32,
     pub packed_file_size: usize,
+    pub overlay_size: u32,
     pub ratio_pct: f64,
     pub orig_blake3: String,
     pub sections: Vec<PackedSectionRecord>,
@@ -87,6 +131,7 @@ pub struct PackedSectionRecord {
     pub comp_size: u32,
     pub virtual_size: u32,
     pub win_protect: u32,
+    pub stored_raw: bool,
     pub orig_raw_offset: u32,
     pub orig_raw_size: u32,
 }

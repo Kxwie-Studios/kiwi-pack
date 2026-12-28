@@ -1,5 +1,6 @@
 use crate::compress::{LCG_ADD, LCG_MULT, SEC_KEY_MIX};
 use crate::x64_asm::{Reg::*, X64Asm};
+use crate::{SEC_FLAG_STORED, SEC_PROT_MASK};
 
 pub const HDR_FLAGS: i32 = 8;
 pub const HDR_SEC_COUNT: i32 = 12;
@@ -12,6 +13,7 @@ pub const HDR_STUB_IAT: i32 = 36;
 pub const HDR_ORIG_IMAGE_BASE: i32 = 40;
 pub const HDR_STREAM_KEY: i32 = 48;
 pub const HDR_SEC_TABLE: i32 = 56;
+pub const HDR_OUTER_TLS_IDX_RVA: i32 = 128;
 
 pub const DESC_SIZE: i32 = 32;
 pub const DESC_DEST_RVA: i32 = 0;
@@ -37,7 +39,7 @@ pub fn build_x64_unpacker_stub(stub_section_rva: u32, stub_entry_rva: u32) -> Re
     a.push(R13);
     a.push(R14);
     a.push(R15);
-    a.sub_ri64(Rsp, 0x38);
+    a.sub_ri64(Rsp, 0x48);
     a.cld();
 
     a.lea_rip_zero(Rax);
@@ -62,12 +64,14 @@ pub fn build_x64_unpacker_stub(stub_section_rva: u32, stub_entry_rva: u32) -> Re
     let sec_done = a.new_label();
     let no_decrypt = a.new_label();
     let dec_loop = a.new_label();
+    let lz_start = a.new_label();
     let lz_loop = a.new_label();
     let lz_lit_ext = a.new_label();
     let lz_lit_copy = a.new_label();
     let lz_match_ext = a.new_label();
     let lz_match_copy = a.new_label();
     let lz_match_loop = a.new_label();
+    let unpack_fail = a.new_label();
 
     a.bind(sec_loop);
     a.cmp_rr32(Rbx, Rbp);
@@ -110,7 +114,19 @@ pub fn build_x64_unpacker_stub(stub_section_rva: u32, stub_entry_rva: u32) -> Re
     a.lea_base_index(R8, Rsi, Rcx);
     a.mov_rm32(Rax, R15, DESC_DEST_RVA);
     a.lea_base_index(Rdi, R12, Rax);
+    a.mov_mr64(Rsp, 0x30, Rdi);
+    a.mov_rm32(Rax, R15, DESC_UNPACKED_SIZE);
+    a.lea_base_index(R9, Rdi, Rax);
+    a.mov_mr64(Rsp, 0x28, R9);
 
+    a.test_m32_i32(R15, DESC_WIN_PROT, SEC_FLAG_STORED);
+    a.je(lz_start);
+    a.cmp_rr32(Rcx, Rax);
+    a.ja(unpack_fail);
+    a.rep_movsb();
+    a.jmp(sec_next);
+
+    a.bind(lz_start);
     a.bind(lz_loop);
     a.cmp_rr64(Rsi, R8);
     a.jae(sec_next);
@@ -124,6 +140,8 @@ pub fn build_x64_unpacker_stub(stub_section_rva: u32, stub_entry_rva: u32) -> Re
     a.jne(lz_lit_copy);
 
     a.bind(lz_lit_ext);
+    a.cmp_rr64(Rsi, R8);
+    a.jae(unpack_fail);
     a.movzx_r32_m8(Rdx, Rsi, 0);
     a.inc64(Rsi);
     a.add_rr32(Rcx, Rdx);
@@ -131,13 +149,24 @@ pub fn build_x64_unpacker_stub(stub_section_rva: u32, stub_entry_rva: u32) -> Re
     a.je(lz_lit_ext);
 
     a.bind(lz_lit_copy);
+    a.lea_base_index(R9, Rsi, Rcx);
+    a.cmp_rr64(R9, R8);
+    a.ja(unpack_fail);
+    a.lea_base_index(R9, Rdi, Rcx);
+    a.cmp_rm64(R9, Rsp, 0x28);
+    a.ja(unpack_fail);
     a.rep_movsb();
 
     a.cmp_rr64(Rsi, R8);
     a.jae(sec_next);
 
+    a.lea_mem(R9, Rsi, 2);
+    a.cmp_rr64(R9, R8);
+    a.ja(unpack_fail);
     a.movzx_r32_m16(Rdx, Rsi, 0);
     a.add_ri64(Rsi, 2);
+    a.test_rr32(Rdx, Rdx);
+    a.je(unpack_fail);
 
     a.and_ri32(Rax, 0x0F);
     a.add_ri32(Rax, 4);
@@ -145,6 +174,8 @@ pub fn build_x64_unpacker_stub(stub_section_rva: u32, stub_entry_rva: u32) -> Re
     a.jne(lz_match_copy);
 
     a.bind(lz_match_ext);
+    a.cmp_rr64(Rsi, R8);
+    a.jae(unpack_fail);
     a.movzx_r32_m8(R9, Rsi, 0);
     a.inc64(Rsi);
     a.add_rr32(Rax, R9);
@@ -154,7 +185,12 @@ pub fn build_x64_unpacker_stub(stub_section_rva: u32, stub_entry_rva: u32) -> Re
     a.bind(lz_match_copy);
     a.mov_rr64(R10, Rdi);
     a.sub_rr64(R10, Rdx);
+    a.cmp_rm64(R10, Rsp, 0x30);
+    a.jb(unpack_fail);
     a.mov_rr32(Rcx, Rax);
+    a.lea_base_index(R9, Rdi, Rcx);
+    a.cmp_rm64(R9, Rsp, 0x28);
+    a.ja(unpack_fail);
 
     a.bind(lz_match_loop);
     a.mov_al_m8(R10);
@@ -246,9 +282,24 @@ pub fn build_x64_unpacker_stub(stub_section_rva: u32, stub_entry_rva: u32) -> Re
 
     a.bind(reloc_done);
 
+    let tls_idx_done = a.new_label();
+    a.mov_rm32(Rax, R13, HDR_OUTER_TLS_IDX_RVA);
+    a.test_rr32(Rax, Rax);
+    a.je(tls_idx_done);
+    a.mov_rm32(Rcx, R13, HDR_ORIG_TLS);
+    a.test_rr32(Rcx, Rcx);
+    a.je(tls_idx_done);
+    a.lea_base_index(Rdx, R12, Rax);
+    a.mov_rm32(Rax, Rdx, 0);
+    a.lea_base_index(Rbx, R12, Rcx);
+    a.mov_rm64(Rcx, Rbx, 16);
+    a.test_rr64(Rcx, Rcx);
+    a.je(tls_idx_done);
+    a.mov_mr32(Rcx, 0, Rax);
+    a.bind(tls_idx_done);
+
     let imp_done = a.new_label();
     let imp_dll_loop = a.new_label();
-    let imp_use_ft = a.new_label();
     let imp_thunk_loop = a.new_label();
     let imp_by_ord = a.new_label();
     let imp_call_gpa = a.new_label();
@@ -263,13 +314,12 @@ pub fn build_x64_unpacker_stub(stub_section_rva: u32, stub_entry_rva: u32) -> Re
 
     a.bind(imp_dll_loop);
     a.mov_rm32(Rax, Rbx, 12);
-    a.mov_rm32(Rdx, Rbx, 16);
     a.test_rr32(Rax, Rax);
-    a.jne(imp_use_ft);
+    a.je(imp_done);
+    a.mov_rm32(Rdx, Rbx, 16);
     a.test_rr32(Rdx, Rdx);
     a.je(imp_done);
 
-    a.bind(imp_use_ft);
     a.lea_base_index(Rcx, R12, Rax);
     a.call_m64(R14, IAT_LOAD_LIBRARY_A);
     a.test_rr64(Rax, Rax);
@@ -326,6 +376,10 @@ pub fn build_x64_unpacker_stub(stub_section_rva: u32, stub_entry_rva: u32) -> Re
     a.mov_ri32(Rcx, 0xC000_0139);
     a.call_m64(R14, IAT_EXIT_PROCESS);
 
+    a.bind(unpack_fail);
+    a.mov_ri32(Rcx, 0xC000_0005);
+    a.call_m64(R14, IAT_EXIT_PROCESS);
+
     a.bind(imp_done);
 
     let prot_loop = a.new_label();
@@ -348,8 +402,11 @@ pub fn build_x64_unpacker_stub(stub_section_rva: u32, stub_entry_rva: u32) -> Re
     a.mov_rm32(Rax, R15, DESC_DEST_RVA);
     a.lea_base_index(Rcx, R12, Rax);
     a.mov_rm32(R8, R15, DESC_WIN_PROT);
+    a.and_ri32(R8, SEC_PROT_MASK as i32);
     a.lea_mem(R9, Rsp, 0x20);
     a.call_m64(R14, IAT_VIRTUAL_PROTECT);
+    a.test_rr32(Rax, Rax);
+    a.je(unpack_fail);
 
     a.bind(prot_next);
     a.add_ri64(R15, DESC_SIZE);
@@ -385,7 +442,7 @@ pub fn build_x64_unpacker_stub(stub_section_rva: u32, stub_entry_rva: u32) -> Re
 
     a.mov_rm32(Rax, R13, HDR_ORIG_OEP);
     a.lea_base_index(Rax, R12, Rax);
-    a.add_ri64(Rsp, 0x38);
+    a.add_ri64(Rsp, 0x48);
     a.pop(R15);
     a.pop(R14);
     a.pop(R13);

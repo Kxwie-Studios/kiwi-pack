@@ -114,6 +114,7 @@ impl X64Asm {
     }
 
     fn emit_modrm_base_index(&mut self, reg_field: u8, base: Reg, index: Reg) {
+        assert_ne!(index, Reg::Rsp, "RSP cannot be encoded as SIB index register");
         let r = (reg_field & 7) << 3;
         let sib = (index.low() << 3) | base.low();
         if base.low() == 5 {
@@ -202,6 +203,12 @@ impl X64Asm {
 
     pub fn mov_mr64(&mut self, base: Reg, disp: i32, src: Reg) {
         self.emit_rex(true, src.hi(), false, base.hi());
+        self.code.push(0x89);
+        self.emit_modrm_mem(src.low(), base, disp);
+    }
+
+    pub fn mov_mr32(&mut self, base: Reg, disp: i32, src: Reg) {
+        self.emit_rex(false, src.hi(), false, base.hi());
         self.code.push(0x89);
         self.emit_modrm_mem(src.low(), base, disp);
     }
@@ -413,6 +420,12 @@ impl X64Asm {
         self.emit_rex(false, b.hi(), false, a.hi());
         self.code.push(0x39);
         self.emit_modrm_reg(b.low(), a);
+    }
+
+    pub fn cmp_rm64(&mut self, reg: Reg, base: Reg, disp: i32) {
+        self.emit_rex(true, reg.hi(), false, base.hi());
+        self.code.push(0x3B);
+        self.emit_modrm_mem(reg.low(), base, disp);
     }
 
     pub fn cmp_ri32(&mut self, a: Reg, imm: i32) {

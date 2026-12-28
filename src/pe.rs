@@ -2,7 +2,13 @@ pub const IMAGE_DOS_SIGNATURE: u16 = 0x5A4D;
 pub const IMAGE_NT_SIGNATURE: u32 = 0x0000_4550;
 pub const IMAGE_NT_OPTIONAL_HDR64_MAGIC: u16 = 0x020B;
 pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+pub const IMAGE_FILE_RELOCS_STRIPPED: u16 = 0x0001;
 pub const IMAGE_FILE_DLL: u16 = 0x2000;
+
+pub const IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE: u16 = 0x0040;
+pub const IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY: u16 = 0x0080;
+pub const IMAGE_DLLCHARACTERISTICS_NX_COMPAT: u16 = 0x0100;
+pub const IMAGE_DLLCHARACTERISTICS_GUARD_CF: u16 = 0x4000;
 
 pub const DIR_EXPORT: usize = 0;
 pub const DIR_IMPORT: usize = 1;
@@ -60,6 +66,13 @@ impl SectionHeader {
             (false, false, _) => PAGE_READONLY,
         }
     }
+
+    pub fn perm_string(&self) -> String {
+        let r = if (self.characteristics & IMAGE_SCN_MEM_READ) != 0 { 'R' } else { '-' };
+        let w = if (self.characteristics & IMAGE_SCN_MEM_WRITE) != 0 { 'W' } else { '-' };
+        let x = if (self.characteristics & IMAGE_SCN_MEM_EXECUTE) != 0 { 'X' } else { '-' };
+        format!("{r}{w}{x}")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +81,7 @@ pub struct ParsedPe64 {
     pub coff_offset: usize,
     pub optional_offset: usize,
     pub size_of_optional_header: usize,
+    pub num_rva_and_sizes: usize,
     pub data_dirs_offset: usize,
     pub section_table_offset: usize,
     pub machine: u16,
@@ -121,24 +135,34 @@ impl ParsedPe64 {
 
         let entry_point_rva = read_u32_le(data, optional_offset + 16)?;
         let image_base = read_u64_le(data, optional_offset + 24)?;
-        let section_alignment = read_u32_le(data, optional_offset + 32)?.max(0x1000);
-        let file_alignment = read_u32_le(data, optional_offset + 36)?.max(0x200);
+        let raw_sec_align = read_u32_le(data, optional_offset + 32)?;
+        let raw_file_align = read_u32_le(data, optional_offset + 36)?;
+        let file_alignment = if raw_file_align.is_power_of_two() && (0x200..=0x10000).contains(&raw_file_align) {
+            raw_file_align
+        } else {
+            0x200
+        };
+        let section_alignment = if raw_sec_align.is_power_of_two() && (0x200..=0x10_0000).contains(&raw_sec_align) {
+            raw_sec_align.max(file_alignment)
+        } else {
+            0x1000
+        };
         let size_of_image = read_u32_le(data, optional_offset + 56)?;
         let size_of_headers = read_u32_le(data, optional_offset + 60)?;
         let checksum_offset = optional_offset + 64;
         let checksum = read_u32_le(data, checksum_offset)?;
         let subsystem = read_u16_le(data, optional_offset + 68)?;
         let dll_characteristics = read_u16_le(data, optional_offset + 70)?;
-        let num_rva_and_sizes = read_u32_le(data, optional_offset + 108)?.min(16);
+        let declared_dirs = read_u32_le(data, optional_offset + 108)?.min(16) as usize;
         let data_dirs_offset = optional_offset + 112;
+        let max_fit_dirs = size_of_optional_header.saturating_sub(112) / 8;
+        let num_rva_and_sizes = declared_dirs.min(max_fit_dirs).min(16);
 
         let mut data_dirs = [DataDir::default(); 16];
-        for (i, d) in data_dirs.iter_mut().enumerate().take(num_rva_and_sizes as usize) {
+        for (i, d) in data_dirs.iter_mut().enumerate().take(num_rva_and_sizes) {
             let off = data_dirs_offset + i * 8;
-            if off + 8 <= optional_offset + size_of_optional_header {
-                d.rva = read_u32_le(data, off)?;
-                d.size = read_u32_le(data, off + 4)?;
-            }
+            d.rva = read_u32_le(data, off)?;
+            d.size = read_u32_le(data, off + 4)?;
         }
 
         let section_table_offset = optional_offset + size_of_optional_header;
@@ -167,6 +191,7 @@ impl ParsedPe64 {
             coff_offset,
             optional_offset,
             size_of_optional_header,
+            num_rva_and_sizes,
             data_dirs_offset,
             section_table_offset,
             machine,
@@ -205,21 +230,60 @@ impl ParsedPe64 {
         }
         None
     }
+
+    pub fn max_section_raw_end(&self, file_len: usize) -> usize {
+        let mut end = (self.size_of_headers as usize).min(file_len);
+        for sec in &self.sections {
+            if sec.raw_size > 0 {
+                let s_end = (sec.raw_offset as usize)
+                    .saturating_add(sec.raw_size as usize)
+                    .min(file_len);
+                if s_end > end {
+                    end = s_end;
+                }
+            }
+        }
+        end
+    }
+
+    pub fn runtime_overlay_range(&self, file_len: usize) -> Option<(usize, usize)> {
+        let raw_end = self.max_section_raw_end(file_len);
+        if raw_end >= file_len {
+            return None;
+        }
+        let sec_dir = self.data_dirs[DIR_SECURITY];
+        let mut end = file_len;
+        if sec_dir.rva != 0 && sec_dir.size != 0 {
+            let cert_start = sec_dir.rva as usize;
+            let cert_end = cert_start.saturating_add(sec_dir.size as usize);
+            if cert_start >= raw_end && cert_end >= file_len {
+                end = cert_start;
+            }
+        }
+        if end > raw_end {
+            Some((raw_end, end))
+        } else {
+            None
+        }
+    }
 }
 
 pub fn compute_pe_checksum(data: &[u8], checksum_field_offset: usize) -> u32 {
     let mut sum: u64 = 0;
     let mut idx = 0usize;
+    let skip_end = checksum_field_offset.saturating_add(4);
     while idx < data.len() {
-        if idx == checksum_field_offset || idx == checksum_field_offset + 2 {
-            idx += 2;
-            continue;
-        }
-        let lo = u64::from(data[idx]);
-        let hi = if idx + 1 < data.len() {
-            u64::from(data[idx + 1])
-        } else {
+        let lo = if idx >= checksum_field_offset && idx < skip_end {
             0
+        } else {
+            u64::from(data[idx])
+        };
+        let hi = if idx + 1 >= data.len()
+            || (idx + 1 >= checksum_field_offset && idx + 1 < skip_end)
+        {
+            0
+        } else {
+            u64::from(data[idx + 1])
         };
         sum += lo | (hi << 8);
         sum = (sum & 0xFFFF) + (sum >> 16);

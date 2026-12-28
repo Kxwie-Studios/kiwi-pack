@@ -1,13 +1,20 @@
 use kiwi_pack::compress::{
-    apply_stream_mask, lz4_compress_block, lz4_decompress_block, section_stream_key,
+    apply_stream_mask, lz4_compress_block, lz4_compress_block_with_level, lz4_decompress_block,
+    section_stream_key,
 };
+use kiwi_pack::diff::diff_pe_bytes;
+use kiwi_pack::html_report::render_pack_report_html;
 use kiwi_pack::packer::{inspect_packed, pack_pe, unpack_pe, verify_packed};
-use kiwi_pack::pe::{write_u16_le, write_u32_le, write_u64_le};
+use kiwi_pack::pe::{
+    write_u16_le, write_u32_le, write_u64_le, ParsedPe64, DIR_BASERELOC, DIR_RESOURCE,
+    IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE, IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY,
+    IMAGE_FILE_RELOCS_STRIPPED,
+};
 use kiwi_pack::stub::build_x64_unpacker_stub;
-use kiwi_pack::PackOptions;
+use kiwi_pack::{CompressionLevel, PackOptions};
 
 #[test]
-fn lz4_and_stream_cipher_round_trip() {
+fn lz4_fast_hc_and_stream_cipher_round_trip() {
     let cases: Vec<Vec<u8>> = vec![
         vec![],
         b"hi".to_vec(),
@@ -19,32 +26,54 @@ fn lz4_and_stream_cipher_round_trip() {
             .collect(),
         {
             let mut mixed = Vec::new();
-            for chunk in 0..40u8 {
+            for chunk in 0..80u8 {
                 mixed.extend_from_slice(b"KIWI_PACK_REPEAT_HEADER_BLOCK_");
                 mixed.push(chunk);
-                mixed.extend((0..64u8).map(|x| x.wrapping_mul(chunk.wrapping_add(3))));
+                mixed.extend_from_slice(b"EXTRA_COMMON_SUFFIX_PATTERN_0123456789_");
+                mixed.extend((0..32u8).map(|x| x.wrapping_mul(chunk.wrapping_add(3))));
             }
             mixed
         },
     ];
 
     for (idx, data) in cases.iter().enumerate() {
-        let mut comp = lz4_compress_block(data);
-        let decomp = lz4_decompress_block(&comp, data.len()).expect("lz4 decode should match");
-        assert_eq!(&decomp, data, "lz4 mismatch on case {idx}");
+        for level in [CompressionLevel::Fast, CompressionLevel::Hc] {
+            let mut comp = lz4_compress_block_with_level(data, level);
+            let decomp =
+                lz4_decompress_block(&comp, data.len()).expect("lz4 decode should match");
+            assert_eq!(&decomp, data, "lz4 {level:?} mismatch on case {idx}");
 
-        let key = section_stream_key(0xCAFE_BABE_1234_5678, idx as u64);
-        apply_stream_mask(&mut comp, key);
-        apply_stream_mask(&mut comp, key);
-        let decomp2 = lz4_decompress_block(&comp, data.len()).expect("post-xor decode should match");
-        assert_eq!(&decomp2, data, "xor round-trip mismatch on case {idx}");
+            let key = section_stream_key(0xCAFE_BABE_1234_5678, idx as u64);
+            apply_stream_mask(&mut comp, key);
+            apply_stream_mask(&mut comp, key);
+            let decomp2 =
+                lz4_decompress_block(&comp, data.len()).expect("post-xor decode should match");
+            assert_eq!(&decomp2, data, "xor round-trip mismatch on case {idx}");
+        }
     }
+
+    let structured = &cases[6];
+    let fast_len = lz4_compress_block(structured).len();
+    let hc_len = lz4_compress_block_with_level(structured, CompressionLevel::Hc).len();
+    assert!(
+        hc_len <= fast_len,
+        "HC ({hc_len}) should be <= Fast ({fast_len})"
+    );
+}
+
+#[test]
+fn lz4_malformed_inputs_reject_without_oom() {
+    assert!(lz4_decompress_block(&[0xF0, 0xFF, 0xFF, 0xFF], 64).is_err());
+    assert!(lz4_decompress_block(&[0x10, 0x41], usize::MAX).is_err());
+    assert!(lz4_decompress_block(&[0x10, 0x41, 0x00, 0x00], 64).is_err());
+    assert!(lz4_decompress_block(&[0x1F, 0x41, 0x01, 0x00, 0xFF, 0xFF, 0xFF], 32).is_err());
+    assert!(lz4_decompress_block(&[0x00], 0).is_err());
 }
 
 #[test]
 fn stub_machine_code_disassembles_cleanly() {
     let stub = build_x64_unpacker_stub(0x8000, 0x8200).expect("stub assembly should succeed");
-    assert!(stub.len() > 200 && stub.len() < 1024);
+    assert!(stub.len() > 300 && stub.len() < 1536);
     let insns = pe_lens::disasm::disassemble_entry(&stub, 0x8200, 0x1_4000_0000, true, 512);
     assert!(!insns.is_empty());
     let has_jmp_rax = insns
@@ -107,29 +136,46 @@ fn build_synthetic_pe64() -> Vec<u8> {
 }
 
 #[test]
-fn synthetic_pe_pack_inspect_unpack_and_tamper_reject() {
-    let orig = build_synthetic_pe64();
+fn synthetic_pe_pack_inspect_unpack_diff_html_and_tamper_reject() {
+    let mut orig = build_synthetic_pe64();
+    orig.extend_from_slice(b"KIWI_OVERLAY_PAYLOAD_9876543210");
     let opts = PackOptions {
         encrypt: true,
         seed: Some(0x1337_C0DE),
         allow_expansion: true,
+        level: CompressionLevel::Hc,
+        keep_resources: true,
+        preserve_overlay: true,
     };
 
     let (mut packed, rep) = pack_pe(&orig, &opts).expect("pack should succeed");
     assert!(rep.encrypted);
     assert!(rep.checksum_valid);
+    assert!(rep.overlay_preserved);
+    assert_eq!(rep.overlay_bytes, b"KIWI_OVERLAY_PAYLOAD_9876543210".len());
+    assert!(packed.ends_with(b"KIWI_OVERLAY_PAYLOAD_9876543210"));
     assert_eq!(rep.original_oep_rva, 0x1000);
+
+    let html = render_pack_report_html("synthetic.exe", &rep);
+    assert!(html.contains("Virtual Address Layout"));
+    assert!(html.contains("LZ4-HC"));
+
+    let diff = diff_pe_bytes(&orig, &packed).expect("diff should succeed");
+    assert_eq!(diff.orig_oep_rva, 0x1000);
+    assert!(diff.kiwi_meta.is_some());
 
     let info = inspect_packed(&packed).expect("inspect should parse KIWIPK01");
     assert_eq!(info.magic, "KIWIPK01");
     assert_eq!(info.section_count, 2);
     assert!(info.encrypted);
+    assert!(info.lz4_hc);
+    assert!(info.overlay_appended);
 
     let (restored, unp) = unpack_pe(&packed).expect("static unpack should succeed");
     assert!(unp.integrity_verified);
     assert_eq!(restored, orig);
 
-    let pe = kiwi_pack::pe::ParsedPe64::parse(&packed).expect("parse packed");
+    let pe = ParsedPe64::parse(&packed).expect("parse packed");
     let data_off = pe
         .rva_to_offset(info.sections[0].comp_rva, packed.len())
         .expect("comp_rva offset");
@@ -137,9 +183,148 @@ fn synthetic_pe_pack_inspect_unpack_and_tamper_reject() {
     assert!(verify_packed(&packed).is_err());
 }
 
+#[test]
+fn header_edge_cases_force_integrity_non_aslr_compact_dirs_and_rsrc() {
+    let mut non_aslr = build_synthetic_pe64();
+    let coff = 0x84;
+    let opt = 0x98;
+    write_u16_le(&mut non_aslr, coff + 18, 0x0022 | IMAGE_FILE_RELOCS_STRIPPED);
+    write_u16_le(
+        &mut non_aslr,
+        opt + 70,
+        0x8160 | IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY,
+    );
+    write_u32_le(&mut non_aslr, opt + 108, 12);
+    non_aslr[0x0380..0x0390].copy_from_slice(b"HEADER_GAP_BYTES");
+
+    let (packed, rep) = pack_pe(&non_aslr, &PackOptions::default()).expect("pack non-ASLR");
+    assert!(!rep.aslr_enabled);
+    let parsed_packed = ParsedPe64::parse(&packed).expect("parse packed");
+    assert_eq!(
+        parsed_packed.dll_characteristics & IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY,
+        0
+    );
+    assert_eq!(
+        parsed_packed.dll_characteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE,
+        0
+    );
+    assert_eq!(parsed_packed.data_dirs[DIR_BASERELOC].rva, 0);
+    let (restored, _) = unpack_pe(&packed).expect("lossless unpack with header gap");
+    assert_eq!(restored, non_aslr);
+
+    let mut with_rsrc = build_synthetic_pe64();
+    let rsrc_off = 0x0A00usize;
+    with_rsrc[rsrc_off..rsrc_off + 0x200].fill(0);
+    let manifest = b"<assembly manifestVersion=\"1.0\"/>";
+    write_u16_le(&mut with_rsrc, rsrc_off + 14, 1);
+    write_u32_le(&mut with_rsrc, rsrc_off + 16, 24);
+    write_u32_le(&mut with_rsrc, rsrc_off + 20, 0x8000_0018);
+
+    write_u16_le(&mut with_rsrc, rsrc_off + 0x18 + 14, 1);
+    write_u32_le(&mut with_rsrc, rsrc_off + 0x18 + 16, 1);
+    write_u32_le(&mut with_rsrc, rsrc_off + 0x18 + 20, 0x8000_0030);
+
+    write_u16_le(&mut with_rsrc, rsrc_off + 0x30 + 14, 1);
+    write_u32_le(&mut with_rsrc, rsrc_off + 0x30 + 16, 0x0409);
+    write_u32_le(&mut with_rsrc, rsrc_off + 0x30 + 20, 0x0048);
+
+    write_u32_le(&mut with_rsrc, rsrc_off + 0x48, 0x2060);
+    write_u32_le(&mut with_rsrc, rsrc_off + 0x4C, manifest.len() as u32);
+    with_rsrc[rsrc_off + 0x60..rsrc_off + 0x60 + manifest.len()].copy_from_slice(manifest);
+
+    let rsrc_dir_off = opt + 112 + DIR_RESOURCE * 8;
+    write_u32_le(&mut with_rsrc, rsrc_dir_off, 0x2000);
+    write_u32_le(&mut with_rsrc, rsrc_dir_off + 4, 0x0200);
+
+    let (rsrc_packed, rsrc_rep) = pack_pe(&with_rsrc, &PackOptions::default()).expect("pack rsrc");
+    assert!(rsrc_rep.resources_preserved);
+    assert!(rsrc_rep.resource_bytes >= manifest.len());
+    let pp = ParsedPe64::parse(&rsrc_packed).expect("parse packed rsrc");
+    assert_ne!(pp.data_dirs[DIR_RESOURCE].rva, 0);
+    assert!(pp.sections.iter().any(|s| s.name == ".kiwipr"));
+    assert!(rsrc_packed
+        .windows(manifest.len())
+        .any(|w| w == manifest));
+    let (rsrc_restored, _) = unpack_pe(&rsrc_packed).expect("lossless unpack rsrc");
+    assert_eq!(rsrc_restored, with_rsrc);
+}
+
+#[test]
+fn raw_bypass_prevents_incompressible_expansion() {
+    let mut orig = build_synthetic_pe64();
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    for b in &mut orig[0x0A00..0x1000] {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *b = (state >> 56) as u8;
+    }
+    let (packed, rep) = pack_pe(&orig, &PackOptions::default()).expect("pack random section");
+    assert!(rep.sections[1].stored_raw);
+    assert_eq!(rep.sections[1].compressed_size, rep.sections[1].raw_size);
+    let (restored, _) = unpack_pe(&packed).expect("unpack raw bypass");
+    assert_eq!(restored, orig);
+}
+
+#[test]
+fn cli_rejects_unknown_flags_and_supports_diff_verify_json() {
+    use std::fs;
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_kiwi-pack");
+    let tmp = std::env::temp_dir().join(format!("kiwi_pack_cli_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("create temp");
+    let orig_p = tmp.join("in.exe");
+    let pack_p = tmp.join("out.exe");
+    let html_p = tmp.join("rep.html");
+    fs::write(&orig_p, build_synthetic_pe64()).expect("write orig");
+
+    let bad = Command::new(bin)
+        .args(["pack"])
+        .arg(&orig_p)
+        .args(["--bogus-flag"])
+        .output()
+        .expect("run cli");
+    assert!(!bad.status.success());
+
+    let ok = Command::new(bin)
+        .args(["pack"])
+        .arg(&orig_p)
+        .args(["--out"])
+        .arg(&pack_p)
+        .args(["--level", "hc", "--encrypt", "--seed", "42", "--verify", "--report"])
+        .arg(&html_p)
+        .output()
+        .expect("run cli pack");
+    assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    assert!(html_p.exists());
+
+    let ver = Command::new(bin)
+        .args(["verify"])
+        .arg(&pack_p)
+        .args(["--json"])
+        .output()
+        .expect("run cli verify");
+    assert!(ver.status.success());
+    assert!(String::from_utf8_lossy(&ver.stdout).contains("\"integrity_verified\": true"));
+
+    let diff = Command::new(bin)
+        .args(["diff"])
+        .arg(&orig_p)
+        .arg(&pack_p)
+        .args(["--json"])
+        .output()
+        .expect("run cli diff");
+    assert!(diff.status.success());
+    assert!(String::from_utf8_lossy(&diff.stdout).contains("\"orig_oep_rva\""));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 #[cfg(windows)]
 #[test]
-fn live_windows_pack_execute_and_lossless_unpack_real_exe() {
+fn live_windows_pack_execute_unwind_threads_overlay_and_hc_ratio() {
     use std::fs;
     use std::process::Command;
 
@@ -149,11 +334,29 @@ fn live_windows_pack_execute_and_lossless_unpack_real_exe() {
 
     let src_path = tmp.join("sample_target.rs");
     let orig_exe = tmp.join("sample_target.exe");
-    let packed_lz4 = tmp.join("sample_lz4.exe");
+    let packed_fast = tmp.join("sample_fast.exe");
+    let packed_hc = tmp.join("sample_hc.exe");
     let packed_enc = tmp.join("sample_enc.exe");
 
     let sample_code = r#"
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::panic;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+thread_local! {
+    static LOCAL_ACC: Cell<u64> = const { Cell::new(0x1357_2468) };
+}
+
+static DROPS: AtomicUsize = AtomicUsize::new(0);
+
+struct DropGuard;
+impl Drop for DropGuard {
+    fn drop(&mut self) {
+        DROPS.fetch_add(1, Ordering::SeqCst);
+    }
+}
 
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
@@ -166,6 +369,14 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
+fn trigger_unwind(depth: u32) -> u32 {
+    let _g = DropGuard;
+    if depth == 0 {
+        panic!("expected_unwind_payload");
+    }
+    trigger_unwind(depth - 1)
+}
+
 fn main() {
     let mut map = BTreeMap::new();
     for i in 0u32..32 {
@@ -173,8 +384,33 @@ fn main() {
     }
     let joined: String = map.iter().map(|(k, v)| format!("{k}={v:08x};")).collect();
     let digest = crc32(joined.as_bytes());
+
+    let caught = panic::catch_unwind(|| trigger_unwind(3)).is_err();
+    let drop_cnt = DROPS.load(Ordering::SeqCst);
+
+    let mut handles = Vec::new();
+    for t in 0u64..4 {
+        handles.push(thread::spawn(move || {
+            LOCAL_ACC.with(|c| {
+                let v = c.get() ^ (t.wrapping_mul(0x9E37_79B9));
+                c.set(v);
+                c.get()
+            })
+        }));
+    }
+    let mut tls_xor = 0u64;
+    for h in handles {
+        tls_xor ^= h.join().unwrap();
+    }
+
+    let exe_bytes = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+    let ov_tag = b"KIWI_LIVE_OVERLAY_CANARY_2026";
+    let has_overlay = exe_bytes.ends_with(ov_tag);
+
     let secret = "KIWI_PACK_RUNTIME_CANARY_8842";
-    println!("canary={secret} crc={digest:08x} count={}", map.len());
+    println!(
+        "canary={secret} crc={digest:08x} unwind={caught}:{drop_cnt} tls={tls_xor:016x} ov={has_overlay}"
+    );
 }
 "#;
     fs::write(&src_path, sample_code).expect("write sample source");
@@ -191,34 +427,63 @@ fn main() {
         String::from_utf8_lossy(&compile.stderr)
     );
 
+    let mut orig_bytes = fs::read(&orig_exe).expect("read original exe");
+    orig_bytes.extend_from_slice(b"KIWI_LIVE_OVERLAY_CANARY_2026");
+    fs::write(&orig_exe, &orig_bytes).expect("write overlay exe");
+
     let base_run = Command::new(&orig_exe).output().expect("run original exe");
     assert!(base_run.status.success());
     let expected_stdout = String::from_utf8_lossy(&base_run.stdout).into_owned();
-    assert!(expected_stdout.contains("KIWI_PACK_RUNTIME_CANARY_8842"));
+    assert!(expected_stdout.contains("unwind=true:4"));
+    assert!(expected_stdout.contains("ov=true"));
 
-    let orig_bytes = fs::read(&orig_exe).expect("read original exe");
-
-    let (lz4_bytes, lz4_rep) = pack_pe(
+    let (fast_bytes, fast_rep) = pack_pe(
         &orig_bytes,
         &PackOptions {
             encrypt: false,
             seed: None,
             allow_expansion: false,
+            level: CompressionLevel::Fast,
+            keep_resources: true,
+            preserve_overlay: true,
         },
     )
-    .expect("lz4 pack should shrink real rust binary");
-    assert!(lz4_rep.packed_size < lz4_rep.original_size);
-    assert!(lz4_rep.checksum_valid);
-    fs::write(&packed_lz4, &lz4_bytes).expect("write packed lz4");
-
-    let lz4_run = Command::new(&packed_lz4).output().expect("execute lz4 packed exe");
+    .expect("fast pack");
+    let (hc_bytes, hc_rep) = pack_pe(
+        &orig_bytes,
+        &PackOptions {
+            encrypt: false,
+            seed: None,
+            allow_expansion: false,
+            level: CompressionLevel::Hc,
+            keep_resources: true,
+            preserve_overlay: true,
+        },
+    )
+    .expect("hc pack");
     assert!(
-        lz4_run.status.success(),
-        "lz4 packed exe failed with {:?}: {}",
-        lz4_run.status.code(),
-        String::from_utf8_lossy(&lz4_run.stderr)
+        hc_rep.packed_size <= fast_rep.packed_size,
+        "HC ({}) should be <= Fast ({})",
+        hc_rep.packed_size,
+        fast_rep.packed_size
     );
-    assert_eq!(String::from_utf8_lossy(&lz4_run.stdout), expected_stdout);
+    assert!(hc_rep.checksum_valid);
+    assert!(hc_rep.overlay_preserved);
+
+    fs::write(&packed_fast, &fast_bytes).expect("write fast");
+    fs::write(&packed_hc, &hc_bytes).expect("write hc");
+
+    for p in [&packed_fast, &packed_hc] {
+        let run = Command::new(p).output().expect("execute packed exe");
+        assert!(
+            run.status.success(),
+            "{} failed with {:?}: {}",
+            p.display(),
+            run.status.code(),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&run.stdout), expected_stdout);
+    }
 
     let (enc_bytes, enc_rep) = pack_pe(
         &orig_bytes,
@@ -226,19 +491,21 @@ fn main() {
             encrypt: true,
             seed: Some(0x2026_0419),
             allow_expansion: false,
+            level: CompressionLevel::Hc,
+            keep_resources: true,
+            preserve_overlay: true,
         },
     )
-    .expect("encrypted pack should shrink real rust binary");
+    .expect("encrypted hc pack");
     assert!(enc_rep.packed_size < enc_rep.original_size);
-    assert!(
-        !enc_bytes
-            .windows(b"KIWI_PACK_RUNTIME_CANARY_8842".len())
-            .any(|w| w == b"KIWI_PACK_RUNTIME_CANARY_8842"),
-        "plaintext canary must not appear on disk inside encrypted packed binary"
-    );
+    assert!(!enc_bytes
+        .windows(b"KIWI_PACK_RUNTIME_CANARY_8842".len())
+        .any(|w| w == b"KIWI_PACK_RUNTIME_CANARY_8842"));
     fs::write(&packed_enc, &enc_bytes).expect("write packed enc");
 
-    let enc_run = Command::new(&packed_enc).output().expect("execute encrypted packed exe");
+    let enc_run = Command::new(&packed_enc)
+        .output()
+        .expect("execute encrypted packed exe");
     assert!(
         enc_run.status.success(),
         "encrypted packed exe failed with {:?}: {}",
@@ -247,7 +514,7 @@ fn main() {
     );
     assert_eq!(String::from_utf8_lossy(&enc_run.stdout), expected_stdout);
 
-    let (restored, unp) = unpack_pe(&enc_bytes).expect("static unpack should succeed");
+    let (restored, unp) = unpack_pe(&enc_bytes).expect("static unpack should restore overlay too");
     assert!(unp.integrity_verified);
     assert_eq!(restored, orig_bytes);
 

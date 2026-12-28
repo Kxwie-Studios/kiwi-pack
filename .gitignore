@@ -2,4 +2,5 @@
 **/*.rs.bk
 *.exe
 *.html
+!src/ui_template.html
 .DS_Store

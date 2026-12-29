@@ -3,8 +3,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use pe_lens::{analyze_bytes, AnalyzeOptions};
 
 use crate::compress::{
-    apply_stream_mask, bcj_x64_decode, bcj_x64_encode, lz4_compress_block_with_level,
-    lz4_decompress_block, section_stream_key,
+    apply_cipher_mask, bcj_x64_decode, bcj_x64_encode, bcj_x64_jcc_decode, bcj_x64_jcc_encode,
+    fnv1a_64_update, lz4_compress_block_with_level, lz4_decompress_block, section_stream_key,
+    FNV64_OFFSET,
 };
 use crate::pe::{
     align_up_u32, align_up_usize, compute_pe_checksum, read_u32_le, read_u64_le, write_u16_le,
@@ -20,13 +21,14 @@ use crate::resources::build_preserved_rsrc_section;
 use crate::stub::build_x64_unpacker_stub;
 use crate::{
     blake3_hex, hex_encode, sha256_hex, shannon_entropy, CompressionLevel, OutputSectionLayout,
-    PackInfo, PackOptions, PackReport, PackedSectionRecord, SectionStat, UnpackReport,
-    FLAG_BCJ_X64, FLAG_ENCRYPTED, FLAG_HAS_EXT_META, FLAG_KEEP_RESOURCES, FLAG_LZ4_HC,
-    FLAG_OVERLAY_APPENDED, FLAG_STATIC_META, PACK_MAGIC, SEC_FLAG_BCJ, SEC_FLAG_STORED,
-    SEC_PROT_MASK,
+    PackInfo, PackOptions, PackReport, PackedSectionRecord, SectionStat, StreamCipher,
+    UnpackReport, FLAG_ARX_STREAM, FLAG_BCJ_JCC, FLAG_BCJ_X64, FLAG_ENCRYPTED, FLAG_HAS_EXT_META,
+    FLAG_IS_DLL, FLAG_KEEP_RESOURCES, FLAG_LZ4_HC, FLAG_OVERLAY_APPENDED, FLAG_RUNTIME_HASH,
+    FLAG_STATIC_META, FLAG_WIPE_PACKED, PACK_MAGIC, SEC_FLAG_BCJ, SEC_FLAG_BCJ_JCC,
+    SEC_FLAG_STORED, SEC_PROT_MASK,
 };
 
-const PACK_HEADER_SIZE: usize = 144;
+const PACK_HEADER_SIZE: usize = 160;
 const SEC_DESC_SIZE: usize = 32;
 const STUB_APIS: [&str; 4] = [
     "LoadLibraryA",
@@ -164,11 +166,9 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
         return Err("Input file exceeds 4 GiB PE32+ limit".to_string());
     }
     let parsed = ParsedPe64::parse(input)?;
-    if (parsed.characteristics & IMAGE_FILE_DLL) != 0 {
-        return Err("DLL packing is not enabled; supply a PE32+ executable (.exe)".to_string());
-    }
-    if parsed.entry_point_rva == 0 {
-        return Err("Input PE has zero AddressOfEntryPoint".to_string());
+    let is_dll = (parsed.characteristics & IMAGE_FILE_DLL) != 0;
+    if !is_dll && parsed.entry_point_rva == 0 {
+        return Err("Input PE executable has zero AddressOfEntryPoint".to_string());
     }
     if parsed.data_dirs[DIR_COM_DESCRIPTOR].rva != 0 {
         return Err(
@@ -233,9 +233,11 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
     };
 
     let mut sec_stats = Vec::with_capacity(parsed.sections.len());
-    let mut comp_blobs: Vec<(Vec<u8>, u32, u32, bool, bool)> =
+    let mut comp_blobs: Vec<(Vec<u8>, u32, u32, bool, bool, bool)> =
         Vec::with_capacity(parsed.sections.len());
     let mut any_bcj = false;
+    let mut any_bcj_jcc = false;
+    let mut runtime_fnv64 = FNV64_OFFSET;
 
     let orig_hdr_len = (parsed.size_of_headers as usize).min(input.len());
     let mut shadow = vec![0u8; input.len()];
@@ -265,38 +267,53 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
         };
         if !slice.is_empty() {
             shadow[raw_start..raw_start + slice.len()].copy_from_slice(slice);
+            runtime_fnv64 = fnv1a_64_update(runtime_fnv64, slice);
         }
 
-        let (mut payload, stored_raw, bcj_filtered) = if slice.is_empty() {
-            (Vec::new(), false, false)
+        let (mut payload, stored_raw, bcj_filtered, bcj_jcc_filtered) = if slice.is_empty() {
+            (Vec::new(), false, false, false)
         } else {
             let plain_comp = lz4_compress_block_with_level(slice, opts.level);
             let is_exec = (sec.characteristics & IMAGE_SCN_MEM_EXECUTE) != 0;
-            let (best_comp, used_bcj) = if opts.bcj && is_exec && slice.len() >= 64 {
-                let mut filtered = slice.to_vec();
-                bcj_x64_encode(&mut filtered);
-                let bcj_comp = lz4_compress_block_with_level(&filtered, opts.level);
-                if bcj_comp.len() < plain_comp.len() {
-                    (bcj_comp, true)
+            let (best_comp, used_bcj, used_jcc) = if opts.bcj && is_exec && slice.len() >= 64 {
+                let mut filt_e8 = slice.to_vec();
+                bcj_x64_encode(&mut filt_e8);
+                let comp_e8 = lz4_compress_block_with_level(&filt_e8, opts.level);
+
+                let mut filt_jcc = slice.to_vec();
+                bcj_x64_jcc_encode(&mut filt_jcc);
+                let comp_jcc = lz4_compress_block_with_level(&filt_jcc, opts.level);
+
+                if comp_jcc.len() < comp_e8.len() && comp_jcc.len() < plain_comp.len() {
+                    (comp_jcc, true, true)
+                } else if comp_e8.len() < plain_comp.len() {
+                    (comp_e8, true, false)
                 } else {
-                    (plain_comp, false)
+                    (plain_comp, false, false)
                 }
             } else {
-                (plain_comp, false)
+                (plain_comp, false, false)
             };
             if best_comp.len() < slice.len() {
                 if used_bcj {
                     any_bcj = true;
                 }
-                (best_comp, false, used_bcj)
+                if used_jcc {
+                    any_bcj_jcc = true;
+                }
+                (best_comp, false, used_bcj, used_jcc)
             } else {
-                (slice.to_vec(), true, false)
+                (slice.to_vec(), true, false, false)
             }
         };
 
         let orig_ent = shannon_entropy(slice);
         if opts.encrypt && !payload.is_empty() {
-            apply_stream_mask(&mut payload, section_stream_key(stream_key, idx as u64));
+            apply_cipher_mask(
+                &mut payload,
+                section_stream_key(stream_key, idx as u64),
+                opts.cipher,
+            );
         }
         let packed_ent = shannon_entropy(&payload);
         let ratio = if slice.is_empty() {
@@ -313,6 +330,7 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
             compressed_size: payload.len() as u32,
             stored_raw,
             bcj_filtered,
+            bcj_jcc_filtered,
             ratio_pct: ratio,
             win_protect: sec.to_win_protect(),
             orig_entropy: orig_ent,
@@ -324,12 +342,17 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
             runtime_vsize,
             stored_raw,
             bcj_filtered,
+            bcj_jcc_filtered,
         ));
     }
 
     let mut orig_hdr_comp = lz4_compress_block_with_level(&input[..orig_hdr_len], opts.level);
     if opts.encrypt {
-        apply_stream_mask(&mut orig_hdr_comp, section_stream_key(stream_key, 0xFFFF));
+        apply_cipher_mask(
+            &mut orig_hdr_comp,
+            section_stream_key(stream_key, 0xFFFF),
+            opts.cipher,
+        );
     }
 
     let ext_meta_raw = build_gap_patch_blob(input, &shadow);
@@ -339,7 +362,11 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
         lz4_compress_block_with_level(&ext_meta_raw, opts.level)
     };
     if opts.encrypt && !ext_meta_comp.is_empty() {
-        apply_stream_mask(&mut ext_meta_comp, section_stream_key(stream_key, 0xFFFE));
+        apply_cipher_mask(
+            &mut ext_meta_comp,
+            section_stream_key(stream_key, 0xFFFE),
+            opts.cipher,
+        );
     }
 
     let sec_table_off = PACK_HEADER_SIZE;
@@ -407,6 +434,14 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
         write_u64_le(&mut data_sec, i * 8, val);
     }
     write_u64_le(&mut data_sec, STUB_APIS.len() * 8, 0);
+
+    let init_state_rva = if is_dll {
+        let init_off = align_up_usize(data_sec.len(), 4);
+        data_sec.resize(init_off + 4, 0);
+        data_sec_va + init_off as u32
+    } else {
+        0
+    };
 
     let mut outer_tls_dir_rva = 0u32;
     let mut outer_tls_idx_rva = 0u32;
@@ -490,8 +525,10 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
         0
     };
 
-    for (idx, (sec, (blob, runtime_copy_len, runtime_vsize, stored_raw, bcj_filtered))) in
-        parsed.sections.iter().zip(comp_blobs.iter()).enumerate()
+    for (
+        idx,
+        (sec, (blob, runtime_copy_len, runtime_vsize, stored_raw, bcj_filtered, bcj_jcc_filtered)),
+    ) in parsed.sections.iter().zip(comp_blobs.iter()).enumerate()
     {
         let comp_off = align_up_usize(data_sec.len(), 8);
         data_sec.resize(comp_off, 0);
@@ -505,7 +542,12 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
 
         let prot_field = (sec.to_win_protect() & SEC_PROT_MASK)
             | if *stored_raw { SEC_FLAG_STORED } else { 0 }
-            | if *bcj_filtered { SEC_FLAG_BCJ } else { 0 };
+            | if *bcj_filtered { SEC_FLAG_BCJ } else { 0 }
+            | if *bcj_jcc_filtered {
+                SEC_FLAG_BCJ_JCC
+            } else {
+                0
+            };
         let d_off = sec_table_off + idx * SEC_DESC_SIZE;
         write_u32_le(&mut stub_sec, d_off, sec.virtual_address);
         write_u32_le(&mut stub_sec, d_off + 4, *runtime_copy_len);
@@ -533,6 +575,9 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
     let mut flags = FLAG_STATIC_META;
     if opts.encrypt {
         flags |= FLAG_ENCRYPTED;
+        if opts.cipher == StreamCipher::Arx {
+            flags |= FLAG_ARX_STREAM;
+        }
     }
     if !ext_meta_comp.is_empty() {
         flags |= FLAG_HAS_EXT_META;
@@ -548,6 +593,18 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
     }
     if any_bcj {
         flags |= FLAG_BCJ_X64;
+    }
+    if any_bcj_jcc {
+        flags |= FLAG_BCJ_JCC;
+    }
+    if is_dll {
+        flags |= FLAG_IS_DLL;
+    }
+    if opts.runtime_integrity {
+        flags |= FLAG_RUNTIME_HASH;
+    }
+    if opts.wipe_packed {
+        flags |= FLAG_WIPE_PACKED;
     }
 
     stub_sec[0..8].copy_from_slice(&PACK_MAGIC);
@@ -575,7 +632,17 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
     write_u32_le(&mut stub_sec, 128, outer_tls_idx_rva);
     write_u32_le(&mut stub_sec, 132, ext_meta_raw.len() as u32);
     write_u32_le(&mut stub_sec, 136, overlay_bytes as u32);
-    write_u32_le(&mut stub_sec, 140, 0);
+    write_u32_le(&mut stub_sec, 140, init_state_rva);
+    write_u64_le(
+        &mut stub_sec,
+        144,
+        if opts.runtime_integrity {
+            runtime_fnv64
+        } else {
+            0
+        },
+    );
+    write_u64_le(&mut stub_sec, 152, 0);
 
     let out_sec_count: u16 = if has_rsrc { 4 } else { 3 };
     let out_hdr_size = align_up_usize(
@@ -789,8 +856,9 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
         ));
     }
 
+    let sample_name = if is_dll { "packed.dll" } else { "packed.exe" };
     let (pe_lens_score, pe_lens_verdict, checksum_valid) =
-        match analyze_bytes("packed.exe", &out, &AnalyzeOptions::default()) {
+        match analyze_bytes(sample_name, &out, &AnalyzeOptions::default()) {
             Ok(rep) => (
                 Some(rep.triage.score),
                 Some(rep.triage.verdict),
@@ -804,9 +872,19 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
         original_size: input.len(),
         packed_size: out.len(),
         ratio_pct,
+        is_dll,
         encrypted: opts.encrypt,
+        cipher: opts.encrypt.then_some(opts.cipher),
         compression_level: opts.level,
         bcj_enabled: any_bcj,
+        bcj_jcc_enabled: any_bcj_jcc,
+        runtime_integrity: opts.runtime_integrity,
+        runtime_fnv64: if opts.runtime_integrity {
+            runtime_fnv64
+        } else {
+            0
+        },
+        wipe_packed: opts.wipe_packed,
         stream_key,
         original_oep_rva: parsed.entry_point_rva,
         stub_entry_rva,
@@ -870,6 +948,7 @@ struct ParsedPackMeta {
     ext_meta_comp_size: u32,
     ext_meta_raw_size: u32,
     overlay_size: u32,
+    runtime_fnv64: u64,
     records: Vec<PackedSectionRecord>,
 }
 
@@ -922,6 +1001,12 @@ fn parse_pack_meta(packed: &[u8]) -> Result<(ParsedPe64, ParsedPackMeta), String
             (0, 0, 0, 0)
         };
 
+    let runtime_fnv64 = if (flags & FLAG_RUNTIME_HASH) != 0 && hdr_off + 152 <= packed.len() {
+        read_u64_le(packed, hdr_off + 144).unwrap_or(0)
+    } else {
+        0
+    };
+
     let sec_table_off = pe
         .rva_to_offset(sec_table_rva, packed.len())
         .ok_or("Invalid section table RVA in KIWIPK01 header")?;
@@ -941,7 +1026,8 @@ fn parse_pack_meta(packed: &[u8]) -> Result<(ParsedPe64, ParsedPackMeta), String
             virtual_size: read_u32_le(packed, d + 16)?,
             win_protect: raw_prot & SEC_PROT_MASK,
             stored_raw: (raw_prot & SEC_FLAG_STORED) != 0,
-            bcj_filtered: (raw_prot & SEC_FLAG_BCJ) != 0,
+            bcj_filtered: (raw_prot & (SEC_FLAG_BCJ | SEC_FLAG_BCJ_JCC)) != 0,
+            bcj_jcc_filtered: (raw_prot & SEC_FLAG_BCJ_JCC) != 0,
             orig_raw_offset: read_u32_le(packed, d + 24)?,
             orig_raw_size: read_u32_le(packed, d + 28)?,
         });
@@ -966,6 +1052,7 @@ fn parse_pack_meta(packed: &[u8]) -> Result<(ParsedPe64, ParsedPackMeta), String
             ext_meta_comp_size,
             ext_meta_raw_size,
             overlay_size,
+            runtime_fnv64,
             records,
         },
     ))
@@ -975,12 +1062,28 @@ pub fn inspect_packed(packed: &[u8]) -> Result<PackInfo, String> {
     let (_, meta) = parse_pack_meta(packed)?;
     let ratio_pct =
         ((packed.len() as f64 / f64::from(meta.orig_file_size.max(1))) * 1000.0).round() / 10.0;
+    let encrypted = (meta.flags & FLAG_ENCRYPTED) != 0;
+    let cipher = if encrypted {
+        Some(if (meta.flags & FLAG_ARX_STREAM) != 0 {
+            StreamCipher::Arx
+        } else {
+            StreamCipher::Lcg
+        })
+    } else {
+        None
+    };
     Ok(PackInfo {
         magic: String::from_utf8_lossy(&PACK_MAGIC).into_owned(),
         flags: meta.flags,
-        encrypted: (meta.flags & FLAG_ENCRYPTED) != 0,
+        is_dll: (meta.flags & FLAG_IS_DLL) != 0,
+        encrypted,
+        cipher,
         lz4_hc: (meta.flags & FLAG_LZ4_HC) != 0,
-        bcj_enabled: (meta.flags & FLAG_BCJ_X64) != 0,
+        bcj_enabled: (meta.flags & (FLAG_BCJ_X64 | FLAG_BCJ_JCC)) != 0,
+        bcj_jcc_enabled: (meta.flags & FLAG_BCJ_JCC) != 0,
+        runtime_integrity: (meta.flags & FLAG_RUNTIME_HASH) != 0,
+        runtime_fnv64: meta.runtime_fnv64,
+        wipe_packed: (meta.flags & FLAG_WIPE_PACKED) != 0,
         resources_preserved: (meta.flags & FLAG_KEEP_RESOURCES) != 0,
         overlay_appended: (meta.flags & FLAG_OVERLAY_APPENDED) != 0,
         section_count: meta.section_count,
@@ -1000,6 +1103,11 @@ pub fn inspect_packed(packed: &[u8]) -> Result<PackInfo, String> {
 pub fn unpack_pe(packed: &[u8]) -> Result<(Vec<u8>, UnpackReport), String> {
     let (pe, meta) = parse_pack_meta(packed)?;
     let encrypted = (meta.flags & FLAG_ENCRYPTED) != 0;
+    let cipher = if (meta.flags & FLAG_ARX_STREAM) != 0 {
+        StreamCipher::Arx
+    } else {
+        StreamCipher::Lcg
+    };
 
     let hdr_data_off = pe
         .rva_to_offset(meta.orig_hdr_rva, packed.len())
@@ -1009,7 +1117,11 @@ pub fn unpack_pe(packed: &[u8]) -> Result<(Vec<u8>, UnpackReport), String> {
         .min(packed.len());
     let mut hdr_comp = packed[hdr_data_off..hdr_end].to_vec();
     if encrypted {
-        apply_stream_mask(&mut hdr_comp, section_stream_key(meta.stream_key, 0xFFFF));
+        apply_cipher_mask(
+            &mut hdr_comp,
+            section_stream_key(meta.stream_key, 0xFFFF),
+            cipher,
+        );
     }
     let orig_headers = lz4_decompress_block(&hdr_comp, meta.orig_hdr_raw_size as usize)?;
 
@@ -1017,6 +1129,7 @@ pub fn unpack_pe(packed: &[u8]) -> Result<(Vec<u8>, UnpackReport), String> {
     let copy_hdr = orig_headers.len().min(restored.len());
     restored[..copy_hdr].copy_from_slice(&orig_headers[..copy_hdr]);
 
+    let mut check_fnv64 = FNV64_OFFSET;
     for (idx, rec) in meta.records.iter().enumerate() {
         if rec.comp_size == 0 || rec.unpacked_size == 0 {
             continue;
@@ -1030,7 +1143,11 @@ pub fn unpack_pe(packed: &[u8]) -> Result<(Vec<u8>, UnpackReport), String> {
         }
         let mut comp = packed[off..end].to_vec();
         if encrypted {
-            apply_stream_mask(&mut comp, section_stream_key(meta.stream_key, idx as u64));
+            apply_cipher_mask(
+                &mut comp,
+                section_stream_key(meta.stream_key, idx as u64),
+                cipher,
+            );
         }
         let mut unpacked = if rec.stored_raw {
             if comp.len() != rec.unpacked_size as usize {
@@ -1040,14 +1157,24 @@ pub fn unpack_pe(packed: &[u8]) -> Result<(Vec<u8>, UnpackReport), String> {
         } else {
             lz4_decompress_block(&comp, rec.unpacked_size as usize)?
         };
-        if rec.bcj_filtered {
+        if rec.bcj_jcc_filtered {
+            bcj_x64_jcc_decode(&mut unpacked);
+        } else if rec.bcj_filtered {
             bcj_x64_decode(&mut unpacked);
         }
+        check_fnv64 = fnv1a_64_update(check_fnv64, &unpacked);
         let dst_off = rec.orig_raw_offset as usize;
         if dst_off.saturating_add(unpacked.len()) > restored.len() {
             return Err(format!("Section {idx} exceeds original file size"));
         }
         restored[dst_off..dst_off + unpacked.len()].copy_from_slice(&unpacked);
+    }
+
+    if (meta.flags & FLAG_RUNTIME_HASH) != 0 && check_fnv64 != meta.runtime_fnv64 {
+        return Err(format!(
+            "Runtime FNV-1a64 integrity mismatch: expected 0x{:016x}, got 0x{:016x}",
+            meta.runtime_fnv64, check_fnv64
+        ));
     }
 
     if (meta.flags & FLAG_HAS_EXT_META) != 0 && meta.ext_meta_comp_size > 0 {
@@ -1060,7 +1187,11 @@ pub fn unpack_pe(packed: &[u8]) -> Result<(Vec<u8>, UnpackReport), String> {
         }
         let mut ext_comp = packed[ext_off..ext_end].to_vec();
         if encrypted {
-            apply_stream_mask(&mut ext_comp, section_stream_key(meta.stream_key, 0xFFFE));
+            apply_cipher_mask(
+                &mut ext_comp,
+                section_stream_key(meta.stream_key, 0xFFFE),
+                cipher,
+            );
         }
         let ext_raw = lz4_decompress_block(&ext_comp, meta.ext_meta_raw_size as usize)?;
         apply_gap_patch_blob(&mut restored, &ext_raw)?;

@@ -15,15 +15,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use pe_lens::{analyze_bytes, AnalyzeOptions};
 use serde::Serialize;
 
+use crate::bench::{bench_pe, BenchReport};
 use crate::diff::{diff_pe_bytes, PeDiffReport};
 use crate::html_report::render_pack_report_html;
 use crate::packer::{
     disassemble_packed_stub, inspect_packed, pack_pe, unpack_pe, verify_packed, StubDisasmLine,
 };
-use crate::pe::ParsedPe64;
+use crate::pe::{ParsedPe64, IMAGE_FILE_DLL};
 use crate::{
     blake3_hex, sha256_hex, shannon_entropy, CompressionLevel, PackInfo, PackOptions, PackReport,
-    UnpackReport,
+    StreamCipher, UnpackReport,
 };
 
 const UI_TEMPLATE: &str = include_str!("ui_template.html");
@@ -51,6 +52,7 @@ struct InputSummary {
     entropy: f64,
     blake3: String,
     sha256: String,
+    is_dll: bool,
     already_packed: bool,
     pe_lens_score: Option<u8>,
     pe_lens_verdict: Option<String>,
@@ -63,6 +65,7 @@ struct WorkbenchSnapshot {
     pack_report: Option<PackReport>,
     pack_info: Option<PackInfo>,
     diff: Option<PeDiffReport>,
+    bench: Option<BenchReport>,
     unpack_report: Option<UnpackReport>,
     stub_disasm: Vec<StubDisasmLine>,
     has_packed_bytes: bool,
@@ -79,6 +82,7 @@ struct ServerState {
     pack_report: Option<PackReport>,
     pack_info: Option<PackInfo>,
     diff: Option<PeDiffReport>,
+    bench: Option<BenchReport>,
     unpack_report: Option<UnpackReport>,
     stub_disasm: Vec<StubDisasmLine>,
 }
@@ -90,6 +94,7 @@ impl ServerState {
             pack_report: self.pack_report.clone(),
             pack_info: self.pack_info.clone(),
             diff: self.diff.clone(),
+            bench: self.bench.clone(),
             unpack_report: self.unpack_report.clone(),
             stub_disasm: self.stub_disasm.clone(),
             has_packed_bytes: self.packed_bytes.is_some(),
@@ -99,6 +104,7 @@ impl ServerState {
 
     fn load_bytes(&mut self, name: String, bytes: Vec<u8>) -> Result<(), String> {
         let pe = ParsedPe64::parse(&bytes)?;
+        let is_dll = (pe.characteristics & IMAGE_FILE_DLL) != 0;
         let already_packed = pe.sections.iter().any(|s| s.name == ".kiwip1");
         let (pe_lens_score, pe_lens_verdict) =
             match analyze_bytes(&name, &bytes, &AnalyzeOptions::default()) {
@@ -146,6 +152,7 @@ impl ServerState {
             entropy: shannon_entropy(&bytes),
             blake3: blake3_hex(&bytes),
             sha256: sha256_hex(&bytes),
+            is_dll,
             already_packed,
             pe_lens_score,
             pe_lens_verdict,
@@ -154,6 +161,7 @@ impl ServerState {
 
         self.pack_report = None;
         self.diff = None;
+        self.bench = None;
         self.unpack_report = None;
         self.restored_bytes = None;
 
@@ -381,7 +389,9 @@ fn handle_client(
 
     match (method, path) {
         ("GET", "/") => {
-            let html = UI_TEMPLATE.replace("__KIWI_PACK_CSRF__", csrf);
+            let html = UI_TEMPLATE
+                .replace("__KIWI_PACK_CSRF__", csrf)
+                .replace("__KIWI_PACK_VERSION__", env!("CARGO_PKG_VERSION"));
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; frame-ancestors 'none'\r\nConnection: close\r\n\r\n",
                 html.len()
@@ -467,7 +477,10 @@ fn handle_client(
                 level: Option<String>,
                 bcj: Option<bool>,
                 encrypt: Option<bool>,
+                cipher: Option<String>,
                 seed: Option<String>,
+                runtime_integrity: Option<bool>,
+                wipe_packed: Option<bool>,
                 keep_resources: Option<bool>,
                 preserve_overlay: Option<bool>,
                 verify: Option<bool>,
@@ -476,7 +489,10 @@ fn handle_client(
                 level: None,
                 bcj: None,
                 encrypt: None,
+                cipher: None,
                 seed: None,
+                runtime_integrity: None,
+                wipe_packed: None,
                 keep_resources: None,
                 preserve_overlay: None,
                 verify: None,
@@ -485,15 +501,24 @@ fn handle_client(
                 Some("fast") => CompressionLevel::Fast,
                 _ => CompressionLevel::Hc,
             };
+            let (encrypt, cipher) = match req.cipher.as_deref() {
+                Some("arx") => (true, StreamCipher::Arx),
+                Some("lcg") => (true, StreamCipher::Lcg),
+                Some("none") => (false, StreamCipher::Arx),
+                _ => (req.encrypt.unwrap_or(false), StreamCipher::Arx),
+            };
             let seed = req.seed.as_deref().and_then(parse_seed);
             let opts = PackOptions {
-                encrypt: req.encrypt.unwrap_or(false),
+                encrypt,
+                cipher,
                 seed,
                 allow_expansion: true,
                 level,
                 bcj: req.bcj.unwrap_or(true),
                 keep_resources: req.keep_resources.unwrap_or(true),
                 preserve_overlay: req.preserve_overlay.unwrap_or(true),
+                runtime_integrity: req.runtime_integrity.unwrap_or(true),
+                wipe_packed: req.wipe_packed.unwrap_or(false),
             };
             let verify_after = req.verify.unwrap_or(true);
 
@@ -520,6 +545,27 @@ fn handle_client(
                         st.diff = diff;
                         st.stub_disasm = disasm;
                         st.unpack_report = verify_rep;
+                        st.snapshot()
+                    } else {
+                        write_json_error(&mut stream, 500, "State lock error");
+                        return;
+                    };
+                    let body = serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec());
+                    write_response(&mut stream, 200, "OK", "application/json", &body);
+                }
+                Err(err) => write_json_error(&mut stream, 400, &err),
+            }
+        }
+        ("POST", "/api/bench") => {
+            let input_opt = state.lock().ok().and_then(|s| s.input_bytes.clone());
+            let Some(input_bytes) = input_opt else {
+                write_json_error(&mut stream, 400, "Load a PE32+ executable or DLL first");
+                return;
+            };
+            match bench_pe(&input_bytes) {
+                Ok(report) => {
+                    let snap = if let Ok(mut st) = state.lock() {
+                        st.bench = Some(report);
                         st.snapshot()
                     } else {
                         write_json_error(&mut stream, 500, "State lock error");
@@ -566,8 +612,8 @@ fn handle_client(
                 .ok()
                 .and_then(|s| s.packed_bytes.clone().map(|b| (s.input_name.clone(), b)));
             if let Some((name, bytes)) = item {
-                let stem = name.strip_suffix(".exe").unwrap_or(&name);
-                write_attachment(&mut stream, &format!("{stem}.packed.exe"), &bytes);
+                let (stem, ext) = split_pe_name(&name);
+                write_attachment(&mut stream, &format!("{stem}.packed.{ext}"), &bytes);
             } else {
                 write_json_error(&mut stream, 404, "No packed binary available");
             }
@@ -582,8 +628,8 @@ fn handle_client(
                 .ok()
                 .and_then(|s| s.restored_bytes.clone().map(|b| (s.input_name.clone(), b)));
             if let Some((name, bytes)) = item {
-                let stem = name.strip_suffix(".exe").unwrap_or(&name);
-                write_attachment(&mut stream, &format!("{stem}.restored.exe"), &bytes);
+                let (stem, ext) = split_pe_name(&name);
+                write_attachment(&mut stream, &format!("{stem}.restored.{ext}"), &bytes);
             } else {
                 write_json_error(&mut stream, 404, "No restored binary available");
             }
@@ -638,6 +684,22 @@ fn parse_seed(s: &str) -> Option<u64> {
         u64::from_str_radix(hex, 16).ok()
     } else {
         t.parse::<u64>().ok()
+    }
+}
+
+fn split_pe_name(name: &str) -> (&str, &str) {
+    if let Some(stem) = name
+        .strip_suffix(".dll")
+        .or_else(|| name.strip_suffix(".DLL"))
+    {
+        (stem, "dll")
+    } else if let Some(stem) = name
+        .strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".EXE"))
+    {
+        (stem, "exe")
+    } else {
+        (name, "exe")
     }
 }
 

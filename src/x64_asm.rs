@@ -147,6 +147,23 @@ impl X64Asm {
         self.code.push(0xA4);
     }
 
+    pub fn rep_stosb(&mut self) {
+        self.code.push(0xF3);
+        self.code.push(0xAA);
+    }
+
+    pub fn ret(&mut self) {
+        self.code.push(0xC3);
+    }
+
+    pub fn lock_cmpxchg_mr32(&mut self, base: Reg, src: Reg) {
+        self.code.push(0xF0);
+        self.emit_rex(false, src.hi(), false, base.hi());
+        self.code.push(0x0F);
+        self.code.push(0xB1);
+        self.emit_modrm_mem(src.low(), base, 0);
+    }
+
     pub fn lea_rip_zero(&mut self, dst: Reg) {
         self.emit_rex(true, dst.hi(), false, false);
         self.code.push(0x8D);
@@ -232,6 +249,20 @@ impl X64Asm {
         self.code.push(0x0F);
         self.code.push(0xB6);
         self.emit_modrm_base_index(dst.low(), base, index);
+    }
+
+    pub fn movzx_r32_m8_sib_disp8(&mut self, dst: Reg, base: Reg, index: Reg, disp: i8) {
+        assert_ne!(
+            index,
+            Reg::Rsp,
+            "RSP cannot be encoded as SIB index register"
+        );
+        self.emit_rex(false, dst.hi(), index.hi(), base.hi());
+        self.code.push(0x0F);
+        self.code.push(0xB6);
+        self.code.push(0x40 | (dst.low() << 3) | 4);
+        self.code.push((index.low() << 3) | base.low());
+        self.code.push(disp as u8);
     }
 
     pub fn movzx_r32_m16(&mut self, dst: Reg, base: Reg, disp: i32) {

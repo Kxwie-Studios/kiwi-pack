@@ -365,16 +365,17 @@ table.grid tbody td {
         <path d="M6 9h12M6 13h8M6 17h12" stroke="#d8dde7" stroke-width="1.5" stroke-linecap="square"/>
       </svg>
       <span class="brand-title">kiwi-pack</span>
-      <span class="brand-ver">1.2.0</span>
+      <span class="brand-ver">__KIWI_PACK_VERSION__</span>
       <span class="vsep"></span>
-      <span class="top-file" id="topFile">No PE32+ executable loaded</span>
+      <span class="top-file" id="topFile">No PE32+ executable or DLL loaded</span>
     </div>
     <div class="toolbar">
       <button class="tb-btn primary" id="btnPackTop" disabled>Pack Binary</button>
+      <button class="tb-btn" id="btnBenchTop" disabled>Benchmark</button>
       <button class="tb-btn" id="btnUnpackTop" disabled>Verify &amp; Unpack</button>
       <span class="vsep"></span>
-      <button class="tb-btn" id="btnSavePacked" disabled>Save Packed .exe</button>
-      <button class="tb-btn" id="btnSaveRestored" disabled>Save Restored .exe</button>
+      <button class="tb-btn" id="btnSavePacked" disabled>Save Packed</button>
+      <button class="tb-btn" id="btnSaveRestored" disabled>Save Restored</button>
       <button class="tb-btn" id="btnSaveHtml" disabled>HTML Report</button>
       <span class="vsep"></span>
       <button class="tb-btn danger" id="btnQuit">Quit</button>
@@ -383,11 +384,11 @@ table.grid tbody td {
 
   <div class="body">
     <aside class="sidebar">
-      <div class="sec-title">Input Executable (PE32+)</div>
-      <div class="drop-zone" id="dropZone">Drop .exe here or click to open</div>
-      <input type="file" id="fileInput" accept=".exe" class="hidden" />
+      <div class="sec-title">Input Image (PE32+ EXE / DLL)</div>
+      <div class="drop-zone" id="dropZone">Drop .exe or .dll here or click to open</div>
+      <input type="file" id="fileInput" accept=".exe,.dll" class="hidden" />
       <div class="path-row">
-        <input class="inp" id="pathInput" placeholder="C:\path\to\app.exe" />
+        <input class="inp" id="pathInput" placeholder="C:\path\to\app.exe or lib.dll" />
         <button class="tb-btn" id="btnLoadPath" style="border-color:var(--line);height:25px">Load</button>
       </div>
 
@@ -399,16 +400,25 @@ table.grid tbody td {
           <option value="fast">LZ4-Fast (Step Acceleration)</option>
         </select>
       </div>
-      <label class="chk"><input type="checkbox" id="optBcj" checked /> x86_64 BCJ E8/E9 code filter</label>
-      <label class="chk"><input type="checkbox" id="optEncrypt" /> Per-section Stream XOR mask</label>
+      <div class="field">
+        <label>Stream Cipher</label>
+        <select class="inp" id="optCipher">
+          <option value="none" selected>Disabled (LZ4 Only)</option>
+          <option value="arx">SplitMix64-ARX (64-bit nonlinear)</option>
+          <option value="lcg">LCG-XOR (legacy 64-bit stream)</option>
+        </select>
+      </div>
+      <label class="chk"><input type="checkbox" id="optBcj" checked /> Adaptive x86_64 BCJ (E8/E9 + 0F 8x Jcc)</label>
       <div class="field">
         <label>Deterministic Seed (optional)</label>
         <input class="inp" id="optSeed" placeholder="e.g. 202604 or 0x1337" />
       </div>
+      <label class="chk"><input type="checkbox" id="optRuntimeHash" checked /> Runtime FNV-1a64 stub integrity check</label>
+      <label class="chk"><input type="checkbox" id="optWipePacked" /> Wipe .kiwipd compressed blobs after unpack</label>
       <label class="chk"><input type="checkbox" id="optRsrc" checked /> Preserve .kiwipr resources (Icon/Ver/Manifest)</label>
       <label class="chk"><input type="checkbox" id="optOverlay" checked /> Preserve runtime overlay</label>
       <label class="chk"><input type="checkbox" id="optVerify" checked /> Auto round-trip BLAKE3 verify</label>
-      <button class="tb-btn primary" id="btnPackSide" style="justify-content:center" disabled>Pack Executable</button>
+      <button class="tb-btn primary" id="btnPackSide" style="justify-content:center" disabled>Pack Image</button>
 
       <div class="sec-title">W^X Output Sections</div>
       <div class="out-sec-list" id="outSecList">
@@ -434,6 +444,7 @@ table.grid tbody td {
         <div class="tabbar" id="mainTabs">
           <button class="tab active" data-tab="sections">Sections <span class="tab-cnt" id="cntSec">0</span></button>
           <button class="tab" data-tab="dirs">Directories &amp; Diff</button>
+          <button class="tab" data-tab="bench">Benchmarks <span class="tab-cnt" id="cntBench">0</span></button>
         </div>
 
         <div class="pane-scroll" id="viewSections">
@@ -468,6 +479,24 @@ table.grid tbody td {
               </tr>
             </thead>
             <tbody id="tbDirs"></tbody>
+          </table>
+        </div>
+
+        <div class="pane-scroll hidden" id="viewBench">
+          <table class="grid">
+            <thead>
+              <tr>
+                <th style="width:164px">Preset</th>
+                <th style="width:110px;text-align:right">Packed Size</th>
+                <th style="width:82px;text-align:right">Ratio</th>
+                <th style="width:100px;text-align:right">Delta</th>
+                <th style="width:82px;text-align:right">Pack ms</th>
+                <th style="width:86px;text-align:right">Verify ms</th>
+                <th style="width:74px;text-align:right">Entropy</th>
+                <th>pe-lens / Flags</th>
+              </tr>
+            </thead>
+            <tbody id="tbBench"></tbody>
           </table>
         </div>
       </section>
@@ -538,7 +567,7 @@ function switchTab(name) {
   document.querySelectorAll("#mainTabs .tab").forEach((b) => {
     b.classList.toggle("active", b.dataset.tab === name);
   });
-  ["sections", "dirs"].forEach((t) => {
+  ["sections", "dirs", "bench"].forEach((t) => {
     $("view" + t.charAt(0).toUpperCase() + t.slice(1)).classList.toggle("hidden", t !== name);
   });
 }
@@ -594,29 +623,34 @@ function renderSnapshot(s) {
   const rep = s.pack_report;
   const info = s.pack_info;
   const diff = s.diff;
+  const bench = s.bench;
   const unp = s.unpack_report;
 
   $("btnPackTop").disabled = !inp || inp.already_packed;
   $("btnPackSide").disabled = !inp || inp.already_packed;
+  $("btnBenchTop").disabled = !inp || inp.already_packed;
   $("btnUnpackTop").disabled = !s.has_packed_bytes;
   $("btnSavePacked").disabled = !s.has_packed_bytes;
   $("btnSaveRestored").disabled = !s.has_restored_bytes;
   $("btnSaveHtml").disabled = !rep;
 
   if (!inp) {
-    $("topFile").textContent = "No PE32+ executable loaded";
+    $("topFile").textContent = "No PE32+ executable or DLL loaded";
     return;
   }
 
-  $("topFile").textContent = `${inp.name}  ·  ${fmtSz(inp.size)}  ·  EP ${hex32(inp.entry_point_rva)}` +
+  $("topFile").textContent = `${inp.name}  ·  ${inp.is_dll ? "PE32+ DLL" : "PE32+ EXE"}  ·  ${fmtSz(inp.size)}  ·  EP ${hex32(inp.entry_point_rva)}` +
     (inp.already_packed ? "  ·  KIWIPK01 packed" : "");
 
   if (rep) {
     const delta = rep.packed_size - rep.original_size;
     const flags = [
+      rep.is_dll ? "DLL" : "EXE",
       rep.compression_level === "hc" ? "LZ4-HC" : "LZ4-Fast",
-      rep.bcj_enabled ? "BCJ-x64" : null,
-      rep.encrypted ? "XOR" : null,
+      rep.bcj_jcc_enabled ? "BCJ+Jcc" : (rep.bcj_enabled ? "BCJ-x64" : null),
+      rep.encrypted ? (rep.cipher === "lcg" ? "LCG" : "ARX") : null,
+      rep.runtime_integrity ? "FNV1a-64" : null,
+      rep.wipe_packed ? "Wipe" : null,
       rep.aslr_enabled ? "ASLR" : null,
       rep.static_tls_bridged ? "TLS" : null,
       rep.resources_preserved ? ".kiwipr" : null,
@@ -661,7 +695,7 @@ function renderSnapshot(s) {
     const algo = rep.compression_level === "hc" ? "LZ4-HC" : "LZ4-Fast";
     for (const sec of rep.sections) {
       const p = permLabel(sec.win_protect);
-      const method = sec.stored_raw ? "STORED" : (sec.bcj_filtered ? `${algo}+BCJ` : algo);
+      const method = sec.stored_raw ? "STORED" : (sec.bcj_jcc_filtered ? `${algo}+BCJ+Jcc` : (sec.bcj_filtered ? `${algo}+BCJ` : algo));
       const tr = document.createElement("tr");
       tr.innerHTML = `
         <td class="mono">${esc(sec.name)}</td>
@@ -716,6 +750,37 @@ function renderSnapshot(s) {
     tbDirs.innerHTML = `<tr><td colspan="6" class="empty-msg">Pack the loaded binary to compute PE data-directory deltas.</td></tr>`;
   }
 
+  const tbBench = $("tbBench");
+  tbBench.innerHTML = "";
+  if (bench && bench.entries && bench.entries.length) {
+    $("cntBench").textContent = String(bench.entries.length);
+    for (const e of bench.entries) {
+      const isBest = e.preset === bench.best_preset;
+      const score = e.pe_lens_score != null ? `${e.pe_lens_score}/100 ${e.pe_lens_verdict || ""}` : "n/a";
+      const extras = [
+        e.bcj_jcc_used ? "BCJ+Jcc" : (e.bcj ? "BCJ" : null),
+        e.cipher ? e.cipher.toUpperCase() : null,
+        e.wipe_packed ? "wipe" : null,
+        e.verified ? "BLAKE3 OK" : "FAIL",
+      ].filter(Boolean).join(" · ");
+      const tr = document.createElement("tr");
+      tr.innerHTML = `
+        <td class="mono ${isBest ? "c-good" : ""}">${esc(e.preset)}${isBest ? " ★" : ""}</td>
+        <td class="num ${isBest ? "c-good" : ""}">${fmtSz(e.packed_size)}</td>
+        <td class="num ${isBest ? "c-good" : ""}">${e.ratio_pct.toFixed(1)}%</td>
+        <td class="num dim">${e.delta_bytes >= 0 ? "+" : ""}${e.delta_bytes} B</td>
+        <td class="num dim">${e.pack_ms.toFixed(1)}</td>
+        <td class="num dim">${e.verify_ms.toFixed(1)}</td>
+        <td class="num dim">${e.entropy.toFixed(3)}</td>
+        <td class="mono muted">${esc(score)} · ${esc(extras)}</td>
+      `;
+      tbBench.appendChild(tr);
+    }
+  } else {
+    $("cntBench").textContent = "0";
+    tbBench.innerHTML = `<tr><td colspan="8" class="empty-msg">Click Benchmark in the toolbar to compare Fast, HC, HC+BCJ, and HC+BCJ+ARX+Wipe presets.</td></tr>`;
+  }
+
   const dis = s.stub_disasm || [];
   $("cntStub").textContent = String(dis.length);
   if (dis.length) {
@@ -742,7 +807,10 @@ function renderSnapshot(s) {
     rows.push(["Stub Entry / Size", `${hex32(rep.stub_entry_rva)} (${rep.stub_code_size} B)`]);
     rows.push(["Packed BLAKE3", rep.packed_blake3]);
     rows.push(["Packed SHA-256", rep.packed_sha256]);
-    rows.push(["Stream XOR Key", rep.encrypted ? hex64(rep.stream_key) : "disabled"]);
+    rows.push(["Stream Cipher", rep.encrypted ? `${(rep.cipher || "arx").toUpperCase()} (${hex64(rep.stream_key)})` : "disabled"]);
+    rows.push(["Runtime FNV-1a64", rep.runtime_integrity ? hex64(rep.runtime_fnv64) : "disabled"]);
+    rows.push(["Post-Unpack Wipe", rep.wipe_packed ? "enabled (zeros .kiwipd blobs)" : "disabled"]);
+    rows.push(["Image Type", rep.is_dll ? "PE32+ DLL (atomic DllMain once-guard)" : "PE32+ EXE"]);
     rows.push(["Resources (.kiwipr)", rep.resources_preserved ? `${rep.resource_bytes} B preserved` : "none"]);
     rows.push(["Static TLS Bridge", rep.static_tls_bridged ? "active (IMAGE_TLS_DIRECTORY64 + relocs)" : "not required"]);
     rows.push(["Overlay Preserved", rep.overlay_preserved ? `${rep.overlay_bytes} B appended` : "none"]);
@@ -793,12 +861,16 @@ async function loadPath() {
 }
 
 async function runPack() {
-  setStatus("Packing PE32+ executable...");
+  setStatus("Packing PE32+ image...");
+  const cipher = $("optCipher").value;
   const payload = {
     level: $("optLevel").value,
     bcj: $("optBcj").checked,
-    encrypt: $("optEncrypt").checked,
+    encrypt: cipher !== "none",
+    cipher,
     seed: $("optSeed").value.trim() || null,
+    runtime_integrity: $("optRuntimeHash").checked,
+    wipe_packed: $("optWipePacked").checked,
     keep_resources: $("optRsrc").checked,
     preserve_overlay: $("optOverlay").checked,
     verify: $("optVerify").checked,
@@ -812,7 +884,21 @@ async function runPack() {
   if (!res.ok) { setStatus("Pack failed: " + (data.error || res.status)); return; }
   renderSnapshot(data);
   const r = data.pack_report;
-  setStatus(`Packed ${fmtSz(r.original_size)} -> ${fmtSz(r.packed_size)} (${r.ratio_pct.toFixed(1)}%, BCJ=${r.bcj_enabled}, verified=${Boolean(data.unpack_report)})`);
+  setStatus(`Packed ${fmtSz(r.original_size)} -> ${fmtSz(r.packed_size)} (${r.ratio_pct.toFixed(1)}%, BCJ=${r.bcj_enabled}, Jcc=${r.bcj_jcc_enabled}, verified=${Boolean(data.unpack_report)})`);
+}
+
+async function runBench() {
+  setStatus("Running 4-preset benchmark matrix...");
+  const res = await fetch("/api/bench", {
+    method: "POST",
+    headers: { "X-Kiwi-Pack-Token": CSRF }
+  });
+  const data = await res.json();
+  if (!res.ok) { setStatus("Benchmark failed: " + (data.error || res.status)); return; }
+  renderSnapshot(data);
+  switchTab("bench");
+  const b = data.bench;
+  setStatus(`Benchmark complete: best=${b.best_preset} (${fmtSz(b.best_size)}, ${b.best_ratio_pct.toFixed(1)}%)`);
 }
 
 async function runUnpack() {
@@ -859,6 +945,7 @@ $("btnLoadPath").onclick = loadPath;
 $("pathInput").onkeydown = (e) => { if (e.key === "Enter") loadPath(); };
 $("btnPackTop").onclick = runPack;
 $("btnPackSide").onclick = runPack;
+$("btnBenchTop").onclick = runBench;
 $("btnUnpackTop").onclick = runUnpack;
 $("btnSavePacked").onclick = () => downloadFile("/api/download/packed", "packed.exe");
 $("btnSaveRestored").onclick = () => downloadFile("/api/download/restored", "restored.exe");

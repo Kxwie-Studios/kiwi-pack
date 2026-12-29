@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod bench;
 pub mod compress;
 pub mod diff;
 pub mod html_report;
@@ -20,9 +21,15 @@ pub const FLAG_KEEP_RESOURCES: u32 = 1 << 3;
 pub const FLAG_OVERLAY_APPENDED: u32 = 1 << 4;
 pub const FLAG_LZ4_HC: u32 = 1 << 5;
 pub const FLAG_BCJ_X64: u32 = 1 << 6;
+pub const FLAG_IS_DLL: u32 = 1 << 7;
+pub const FLAG_RUNTIME_HASH: u32 = 1 << 8;
+pub const FLAG_WIPE_PACKED: u32 = 1 << 9;
+pub const FLAG_ARX_STREAM: u32 = 1 << 10;
+pub const FLAG_BCJ_JCC: u32 = 1 << 11;
 
 pub const SEC_FLAG_STORED: u32 = 0x8000_0000;
 pub const SEC_FLAG_BCJ: u32 = 0x4000_0000;
+pub const SEC_FLAG_BCJ_JCC: u32 = 0x2000_0000;
 pub const SEC_PROT_MASK: u32 = 0x00FF_FFFF;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,27 +39,40 @@ pub enum CompressionLevel {
     Hc,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamCipher {
+    Lcg,
+    Arx,
+}
+
 #[derive(Debug, Clone)]
 pub struct PackOptions {
     pub encrypt: bool,
+    pub cipher: StreamCipher,
     pub seed: Option<u64>,
     pub allow_expansion: bool,
     pub level: CompressionLevel,
     pub bcj: bool,
     pub keep_resources: bool,
     pub preserve_overlay: bool,
+    pub runtime_integrity: bool,
+    pub wipe_packed: bool,
 }
 
 impl Default for PackOptions {
     fn default() -> Self {
         Self {
             encrypt: false,
+            cipher: StreamCipher::Arx,
             seed: None,
             allow_expansion: true,
             level: CompressionLevel::Hc,
             bcj: true,
             keep_resources: true,
             preserve_overlay: true,
+            runtime_integrity: true,
+            wipe_packed: false,
         }
     }
 }
@@ -67,6 +87,8 @@ pub struct SectionStat {
     pub stored_raw: bool,
     #[serde(default)]
     pub bcj_filtered: bool,
+    #[serde(default)]
+    pub bcj_jcc_filtered: bool,
     pub ratio_pct: f64,
     pub win_protect: u32,
     pub orig_entropy: f64,
@@ -87,10 +109,22 @@ pub struct PackReport {
     pub original_size: usize,
     pub packed_size: usize,
     pub ratio_pct: f64,
+    #[serde(default)]
+    pub is_dll: bool,
     pub encrypted: bool,
+    #[serde(default)]
+    pub cipher: Option<StreamCipher>,
     pub compression_level: CompressionLevel,
     #[serde(default)]
     pub bcj_enabled: bool,
+    #[serde(default)]
+    pub bcj_jcc_enabled: bool,
+    #[serde(default)]
+    pub runtime_integrity: bool,
+    #[serde(default)]
+    pub runtime_fnv64: u64,
+    #[serde(default)]
+    pub wipe_packed: bool,
     pub stream_key: u64,
     pub original_oep_rva: u32,
     pub stub_entry_rva: u32,
@@ -115,10 +149,22 @@ pub struct PackReport {
 pub struct PackInfo {
     pub magic: String,
     pub flags: u32,
+    #[serde(default)]
+    pub is_dll: bool,
     pub encrypted: bool,
+    #[serde(default)]
+    pub cipher: Option<StreamCipher>,
     pub lz4_hc: bool,
     #[serde(default)]
     pub bcj_enabled: bool,
+    #[serde(default)]
+    pub bcj_jcc_enabled: bool,
+    #[serde(default)]
+    pub runtime_integrity: bool,
+    #[serde(default)]
+    pub runtime_fnv64: u64,
+    #[serde(default)]
+    pub wipe_packed: bool,
     pub resources_preserved: bool,
     pub overlay_appended: bool,
     pub section_count: u32,
@@ -145,6 +191,8 @@ pub struct PackedSectionRecord {
     pub stored_raw: bool,
     #[serde(default)]
     pub bcj_filtered: bool,
+    #[serde(default)]
+    pub bcj_jcc_filtered: bool,
     pub orig_raw_offset: u32,
     pub orig_raw_size: u32,
 }

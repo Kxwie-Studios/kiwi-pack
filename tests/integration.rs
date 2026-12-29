@@ -1,9 +1,11 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
+use kiwi_pack::bench::bench_pe;
 use kiwi_pack::compress::{
-    apply_stream_mask, bcj_x64_decode, bcj_x64_encode, lz4_compress_block,
-    lz4_compress_block_with_level, lz4_decompress_block, section_stream_key,
+    apply_arx_stream_mask, apply_stream_mask, bcj_x64_decode, bcj_x64_encode, bcj_x64_jcc_decode,
+    bcj_x64_jcc_encode, fnv1a_64_update, lz4_compress_block, lz4_compress_block_with_level,
+    lz4_decompress_block, section_stream_key, FNV64_OFFSET,
 };
 use kiwi_pack::diff::diff_pe_bytes;
 use kiwi_pack::html_report::render_pack_report_html;
@@ -13,45 +15,88 @@ use kiwi_pack::packer::{
 use kiwi_pack::pe::{
     write_u16_le, write_u32_le, write_u64_le, ParsedPe64, DIR_BASERELOC, DIR_RESOURCE,
     IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE, IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY,
-    IMAGE_FILE_RELOCS_STRIPPED,
+    IMAGE_FILE_DLL, IMAGE_FILE_RELOCS_STRIPPED,
 };
 use kiwi_pack::server::start_background_server;
 use kiwi_pack::stub::build_x64_unpacker_stub;
-use kiwi_pack::{CompressionLevel, PackOptions};
+use kiwi_pack::{CompressionLevel, PackOptions, StreamCipher};
 
 #[test]
-fn bcj_x64_filter_is_bijective_and_improves_call_heavy_compression() {
+fn bcj_x64_and_jcc_filters_are_bijective_and_improve_compression() {
     let mut code = Vec::new();
     let target_off = 0x1000i32;
     for i in 0..120i32 {
         let cur = code.len() as i32;
-        code.push(if i % 3 == 0 { 0xE9 } else { 0xE8 });
-        let rel = target_off.wrapping_sub(cur + 5);
-        code.extend_from_slice(&rel.to_le_bytes());
+        if i % 2 == 0 {
+            code.push(0x0F);
+            code.push(0x84 + ((i as u8) & 1));
+            let rel = target_off.wrapping_sub(cur + 6);
+            code.extend_from_slice(&rel.to_le_bytes());
+        } else {
+            code.push(if i % 3 == 0 { 0xE9 } else { 0xE8 });
+            let rel = target_off.wrapping_sub(cur + 5);
+            code.extend_from_slice(&rel.to_le_bytes());
+        }
         code.extend_from_slice(&[0x48, 0x89, 0xC7, 0x90]);
     }
     let orig = code.clone();
     let plain_len = lz4_compress_block_with_level(&orig, CompressionLevel::Hc).len();
-    bcj_x64_encode(&mut code);
-    let bcj_len = lz4_compress_block_with_level(&code, CompressionLevel::Hc).len();
-    assert!(
-        bcj_len < plain_len,
-        "BCJ ({bcj_len}) should shrink call-heavy code vs plain LZ4-HC ({plain_len})"
-    );
-    bcj_x64_decode(&mut code);
-    assert_eq!(code, orig);
 
-    let mut prng: Vec<u8> = (0..4096usize)
+    let mut e8_buf = orig.clone();
+    bcj_x64_encode(&mut e8_buf);
+    let e8_len = lz4_compress_block_with_level(&e8_buf, CompressionLevel::Hc).len();
+    bcj_x64_decode(&mut e8_buf);
+    assert_eq!(e8_buf, orig);
+
+    let mut jcc_buf = orig.clone();
+    bcj_x64_jcc_encode(&mut jcc_buf);
+    let jcc_len = lz4_compress_block_with_level(&jcc_buf, CompressionLevel::Hc).len();
+    bcj_x64_jcc_decode(&mut jcc_buf);
+    assert_eq!(jcc_buf, orig);
+
+    assert!(
+        jcc_len < e8_len && e8_len < plain_len,
+        "BCJ+Jcc ({jcc_len}) < BCJ ({e8_len}) < plain ({plain_len})"
+    );
+
+    let mut prng: Vec<u8> = (0..8192usize)
         .map(|i| ((i.wrapping_mul(1_103_515_245).wrapping_add(12345)) >> 8) as u8)
         .collect();
     let prng_orig = prng.clone();
     bcj_x64_encode(&mut prng);
     bcj_x64_decode(&mut prng);
     assert_eq!(prng, prng_orig);
+
+    bcj_x64_jcc_encode(&mut prng);
+    bcj_x64_jcc_decode(&mut prng);
+    assert_eq!(prng, prng_orig);
+
+    let mut edge_tail = vec![0x90, 0x0F, 0x84, 0x11, 0x22, 0x33];
+    let edge_orig = edge_tail.clone();
+    bcj_x64_jcc_encode(&mut edge_tail);
+    bcj_x64_jcc_decode(&mut edge_tail);
+    assert_eq!(edge_tail, edge_orig);
 }
 
 #[test]
-fn local_ui_server_enforces_loopback_host_csp_and_csrf() {
+fn splitmix64_arx_and_fnv64_round_trip() {
+    let mut data: Vec<u8> = (0..2048usize)
+        .map(|i| (i.wrapping_mul(37) & 0xFF) as u8)
+        .collect();
+    let orig = data.clone();
+    let key = section_stream_key(0xDEAD_BEEF_CAFE_BABE, 3);
+    apply_arx_stream_mask(&mut data, key);
+    assert_ne!(data, orig);
+    apply_arx_stream_mask(&mut data, key);
+    assert_eq!(data, orig);
+
+    let whole = fnv1a_64_update(FNV64_OFFSET, &orig);
+    let split = fnv1a_64_update(fnv1a_64_update(FNV64_OFFSET, &orig[..777]), &orig[777..]);
+    assert_eq!(whole, split);
+}
+
+#[test]
+fn local_ui_server_enforces_loopback_host_csp_and_csrf_and_bench() {
     let srv = start_background_server(0, None).expect("loopback server should bind");
     let addr = srv.addr;
 
@@ -90,6 +135,37 @@ fn local_ui_server_enforces_loopback_host_csp_and_csrf() {
         assert!(resp.starts_with("HTTP/1.1 200"));
         assert!(resp.contains("X-Frame-Options: DENY"));
         assert!(resp.contains("Content-Security-Policy:"));
+        assert!(resp.contains(env!("CARGO_PKG_VERSION")));
+    }
+
+    {
+        let sample = build_synthetic_pe64();
+        let mut s = TcpStream::connect(addr).unwrap();
+        let req = format!(
+            "POST /api/upload HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Kiwi-Pack-Token: {}\r\nX-File-Name: sample.exe\r\nContent-Length: {}\r\n\r\n",
+            addr.port(),
+            srv.csrf,
+            sample.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        s.write_all(&sample).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"));
+    }
+
+    {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let req = format!(
+            "POST /api/bench HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Kiwi-Pack-Token: {}\r\nContent-Length: 0\r\n\r\n",
+            addr.port(),
+            srv.csrf
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"));
+        assert!(resp.contains("hc+bcj+arx+wipe"));
     }
 
     srv.stop();
@@ -154,13 +230,27 @@ fn lz4_malformed_inputs_reject_without_oom() {
 #[test]
 fn stub_machine_code_disassembles_cleanly() {
     let stub = build_x64_unpacker_stub(0x8000, 0x8200).expect("stub assembly should succeed");
-    assert!(stub.len() > 300 && stub.len() < 1536);
-    let insns = pe_lens::disasm::disassemble_entry(&stub, 0x8200, 0x1_4000_0000, true, 512);
+    assert!(stub.len() > 400 && stub.len() < 2048);
+    let insns = pe_lens::disasm::disassemble_entry(&stub, 0x8200, 0x1_4000_0000, true, 1024);
     assert!(!insns.is_empty());
-    let has_jmp_rax = insns
-        .iter()
-        .any(|i| i.mnemonic == "jmp" && i.operands == "rax");
-    assert!(has_jmp_rax, "stub must end with jmp rax to OEP");
+    assert!(
+        insns
+            .iter()
+            .any(|i| i.mnemonic == "jmp" && i.operands == "rax"),
+        "stub must end with jmp rax to OEP"
+    );
+    assert!(
+        insns.iter().any(|i| i.mnemonic.contains("cmpxchg")),
+        "stub must emit atomic cmpxchg once-guard for DLLs"
+    );
+    assert!(
+        insns.iter().any(|i| i.mnemonic.contains("stosb")),
+        "stub must emit rep stosb wipe routine"
+    );
+    assert!(
+        insns.iter().any(|i| i.mnemonic == "ret"),
+        "stub must emit ret for DLL return paths"
+    );
 }
 
 fn build_synthetic_pe64() -> Vec<u8> {
@@ -217,21 +307,29 @@ fn build_synthetic_pe64() -> Vec<u8> {
 }
 
 #[test]
-fn synthetic_pe_pack_inspect_unpack_diff_html_and_tamper_reject() {
+fn synthetic_pe_and_dll_pack_inspect_unpack_diff_bench_and_tamper_reject() {
     let mut orig = build_synthetic_pe64();
     orig.extend_from_slice(b"KIWI_OVERLAY_PAYLOAD_9876543210");
     let opts = PackOptions {
         encrypt: true,
+        cipher: StreamCipher::Arx,
         seed: Some(0x1337_C0DE),
         allow_expansion: true,
         level: CompressionLevel::Hc,
         bcj: true,
         keep_resources: true,
         preserve_overlay: true,
+        runtime_integrity: true,
+        wipe_packed: true,
     };
 
     let (mut packed, rep) = pack_pe(&orig, &opts).expect("pack should succeed");
     assert!(rep.encrypted);
+    assert_eq!(rep.cipher, Some(StreamCipher::Arx));
+    assert!(rep.runtime_integrity);
+    assert_ne!(rep.runtime_fnv64, 0);
+    assert!(rep.wipe_packed);
+    assert!(!rep.is_dll);
     assert!(rep.checksum_valid);
     assert!(rep.overlay_preserved);
     assert_eq!(rep.overlay_bytes, b"KIWI_OVERLAY_PAYLOAD_9876543210".len());
@@ -242,16 +340,24 @@ fn synthetic_pe_pack_inspect_unpack_diff_html_and_tamper_reject() {
 
     let html = render_pack_report_html("synthetic.exe", &rep);
     assert!(html.contains("Virtual Address Layout"));
-    assert!(html.contains("LZ4-HC"));
+    assert!(html.contains("SplitMix64-ARX"));
+    assert!(html.contains(env!("CARGO_PKG_VERSION")));
 
     let diff = diff_pe_bytes(&orig, &packed).expect("diff should succeed");
     assert_eq!(diff.orig_oep_rva, 0x1000);
     assert!(diff.kiwi_meta.is_some());
 
+    let bench = bench_pe(&orig).expect("bench should succeed");
+    assert_eq!(bench.entries.len(), 4);
+    assert!(bench.entries.iter().all(|e| e.verified));
+
     let info = inspect_packed(&packed).expect("inspect should parse KIWIPK01");
     assert_eq!(info.magic, "KIWIPK01");
     assert_eq!(info.section_count, 2);
     assert!(info.encrypted);
+    assert_eq!(info.cipher, Some(StreamCipher::Arx));
+    assert!(info.runtime_integrity);
+    assert!(info.wipe_packed);
     assert!(info.lz4_hc);
     assert!(info.overlay_appended);
 
@@ -265,6 +371,15 @@ fn synthetic_pe_pack_inspect_unpack_diff_html_and_tamper_reject() {
         .expect("comp_rva offset");
     packed[data_off] ^= 0x55;
     assert!(verify_packed(&packed).is_err());
+
+    let mut dll = build_synthetic_pe64();
+    write_u16_le(&mut dll, 0x84 + 18, 0x0022 | IMAGE_FILE_DLL);
+    write_u32_le(&mut dll, 0x98 + 16, 0);
+    let (packed_dll, dll_rep) = pack_pe(&dll, &PackOptions::default()).expect("zero-oep dll pack");
+    assert!(dll_rep.is_dll);
+    assert_eq!(dll_rep.original_oep_rva, 0);
+    let (restored_dll, _) = unpack_pe(&packed_dll).expect("lossless dll unpack");
+    assert_eq!(restored_dll, dll);
 }
 
 #[test]
@@ -353,7 +468,7 @@ fn raw_bypass_prevents_incompressible_expansion() {
 }
 
 #[test]
-fn cli_rejects_unknown_flags_and_supports_diff_verify_json() {
+fn cli_rejects_unknown_flags_and_supports_diff_verify_bench_json() {
     use std::fs;
     use std::process::Command;
 
@@ -382,9 +497,11 @@ fn cli_rejects_unknown_flags_and_supports_diff_verify_json() {
         .args([
             "--level",
             "hc",
-            "--encrypt",
+            "--cipher",
+            "arx",
             "--seed",
             "42",
+            "--wipe-packed",
             "--verify",
             "--report",
         ])
@@ -417,12 +534,21 @@ fn cli_rejects_unknown_flags_and_supports_diff_verify_json() {
     assert!(diff.status.success());
     assert!(String::from_utf8_lossy(&diff.stdout).contains("\"orig_oep_rva\""));
 
+    let bench = Command::new(bin)
+        .args(["bench"])
+        .arg(&orig_p)
+        .args(["--json"])
+        .output()
+        .expect("run cli bench");
+    assert!(bench.status.success());
+    assert!(String::from_utf8_lossy(&bench.stdout).contains("\"best_preset\""));
+
     let _ = fs::remove_dir_all(&tmp);
 }
 
 #[cfg(windows)]
 #[test]
-fn live_windows_pack_execute_unwind_threads_overlay_and_hc_ratio() {
+fn live_windows_pack_execute_unwind_threads_arx_wipe_and_runtime_tamper() {
     use std::fs;
     use std::process::Command;
 
@@ -434,7 +560,9 @@ fn live_windows_pack_execute_unwind_threads_overlay_and_hc_ratio() {
     let orig_exe = tmp.join("sample_target.exe");
     let packed_fast = tmp.join("sample_fast.exe");
     let packed_hc = tmp.join("sample_hc.exe");
-    let packed_enc = tmp.join("sample_enc.exe");
+    let packed_arx = tmp.join("sample_arx.exe");
+    let packed_lcg = tmp.join("sample_lcg.exe");
+    let packed_tampered = tmp.join("sample_tampered.exe");
 
     let sample_code = r#"
 use std::cell::Cell;
@@ -539,12 +667,15 @@ fn main() {
         &orig_bytes,
         &PackOptions {
             encrypt: false,
+            cipher: StreamCipher::Arx,
             seed: None,
             allow_expansion: false,
             level: CompressionLevel::Fast,
             bcj: false,
             keep_resources: true,
             preserve_overlay: true,
+            runtime_integrity: true,
+            wipe_packed: false,
         },
     )
     .expect("fast pack");
@@ -552,12 +683,15 @@ fn main() {
         &orig_bytes,
         &PackOptions {
             encrypt: false,
+            cipher: StreamCipher::Arx,
             seed: None,
             allow_expansion: false,
             level: CompressionLevel::Hc,
             bcj: true,
             keep_resources: true,
             preserve_overlay: true,
+            runtime_integrity: true,
+            wipe_packed: false,
         },
     )
     .expect("hc pack");
@@ -589,39 +723,273 @@ fn main() {
         assert_eq!(String::from_utf8_lossy(&run.stdout), expected_stdout);
     }
 
-    let (enc_bytes, enc_rep) = pack_pe(
+    let (arx_bytes, arx_rep) = pack_pe(
         &orig_bytes,
         &PackOptions {
             encrypt: true,
+            cipher: StreamCipher::Arx,
             seed: Some(0x2026_0419),
             allow_expansion: false,
             level: CompressionLevel::Hc,
             bcj: true,
             keep_resources: true,
             preserve_overlay: true,
+            runtime_integrity: true,
+            wipe_packed: true,
         },
     )
-    .expect("encrypted hc pack");
-    assert!(enc_rep.packed_size < enc_rep.original_size);
-    assert!(!enc_bytes
+    .expect("arx encrypted hc pack");
+    assert!(arx_rep.packed_size < arx_rep.original_size);
+    assert_eq!(arx_rep.cipher, Some(StreamCipher::Arx));
+    assert!(arx_rep.wipe_packed);
+    assert!(!arx_bytes
         .windows(b"KIWI_PACK_RUNTIME_CANARY_8842".len())
         .any(|w| w == b"KIWI_PACK_RUNTIME_CANARY_8842"));
-    fs::write(&packed_enc, &enc_bytes).expect("write packed enc");
+    fs::write(&packed_arx, &arx_bytes).expect("write packed arx");
 
-    let enc_run = Command::new(&packed_enc)
+    let arx_run = Command::new(&packed_arx)
         .output()
-        .expect("execute encrypted packed exe");
+        .expect("execute arx packed exe");
     assert!(
-        enc_run.status.success(),
-        "encrypted packed exe failed with {:?}: {}",
-        enc_run.status.code(),
-        String::from_utf8_lossy(&enc_run.stderr)
+        arx_run.status.success(),
+        "arx packed exe failed with {:?}: {}",
+        arx_run.status.code(),
+        String::from_utf8_lossy(&arx_run.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&enc_run.stdout), expected_stdout);
+    assert_eq!(String::from_utf8_lossy(&arx_run.stdout), expected_stdout);
 
-    let (restored, unp) = unpack_pe(&enc_bytes).expect("static unpack should restore overlay too");
+    let (lcg_bytes, lcg_rep) = pack_pe(
+        &orig_bytes,
+        &PackOptions {
+            encrypt: true,
+            cipher: StreamCipher::Lcg,
+            seed: Some(0x2026_0419),
+            allow_expansion: false,
+            level: CompressionLevel::Hc,
+            bcj: true,
+            keep_resources: true,
+            preserve_overlay: true,
+            runtime_integrity: true,
+            wipe_packed: false,
+        },
+    )
+    .expect("lcg encrypted hc pack");
+    assert_eq!(lcg_rep.cipher, Some(StreamCipher::Lcg));
+    fs::write(&packed_lcg, &lcg_bytes).expect("write packed lcg");
+    let lcg_run = Command::new(&packed_lcg)
+        .output()
+        .expect("execute lcg packed exe");
+    assert!(lcg_run.status.success());
+    assert_eq!(String::from_utf8_lossy(&lcg_run.stdout), expected_stdout);
+
+    let mut tampered = arx_bytes.clone();
+    let pe_t = ParsedPe64::parse(&tampered).expect("parse tampered");
+    let stub_sec = pe_t.sections.iter().find(|s| s.name == ".kiwip1").unwrap();
+    let fnv_off = stub_sec.raw_offset as usize + 144;
+    tampered[fnv_off] ^= 0x01;
+    fs::write(&packed_tampered, &tampered).expect("write tampered");
+    let tam_run = Command::new(&packed_tampered)
+        .output()
+        .expect("execute tampered exe");
+    assert!(
+        !tam_run.status.success(),
+        "tampered binary must fail runtime FNV-1a64 integrity check"
+    );
+    assert_eq!(tam_run.status.code(), Some(-1073741790));
+
+    let (restored, unp) = unpack_pe(&arx_bytes).expect("static unpack should restore overlay too");
     assert!(unp.integrity_verified);
     assert_eq!(restored, orig_bytes);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[cfg(windows)]
+#[test]
+fn live_windows_pack_and_load_pe32_plus_dll_with_exports_threads_and_tamper() {
+    use std::fs;
+    use std::process::Command;
+
+    let tmp = std::env::temp_dir().join(format!("kiwi_pack_dll_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("create temp dir");
+
+    let dll_src = tmp.join("sample_lib.rs");
+    let orig_dll = tmp.join("sample_lib.dll");
+    let packed_dll = tmp.join("sample_lib.packed.dll");
+    let tampered_dll = tmp.join("sample_lib.tampered.dll");
+    let host_src = tmp.join("host_loader.rs");
+    let host_exe = tmp.join("host_loader.exe");
+
+    let dll_code = r#"
+use std::cell::Cell;
+use std::panic;
+
+thread_local! {
+    static DLL_ACC: Cell<u64> = const { Cell::new(0x1000_2000) };
+}
+
+#[no_mangle]
+pub extern "C" fn kiwi_add(a: u64, b: u64) -> u64 {
+    a.wrapping_mul(31).wrapping_add(b ^ 0x5A5A)
+}
+
+#[no_mangle]
+pub extern "C" fn kiwi_tls_step(delta: u64) -> u64 {
+    DLL_ACC.with(|c| {
+        let next = c.get().wrapping_add(delta);
+        c.set(next);
+        next
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn kiwi_unwind_check() -> u32 {
+    if panic::catch_unwind(|| {
+        panic!("dll_unwind_test");
+    })
+    .is_err()
+    {
+        1
+    } else {
+        0
+    }
+}
+"#;
+    fs::write(&dll_src, dll_code).expect("write dll source");
+
+    let compile_dll = Command::new("rustc")
+        .args(["--crate-type", "cdylib", "-O", "-o"])
+        .arg(&orig_dll)
+        .arg(&dll_src)
+        .output()
+        .expect("compile cdylib");
+    assert!(
+        compile_dll.status.success(),
+        "rustc cdylib failed: {}",
+        String::from_utf8_lossy(&compile_dll.stderr)
+    );
+
+    let orig_bytes = fs::read(&orig_dll).expect("read original dll");
+    let (packed_bytes, rep) = pack_pe(
+        &orig_bytes,
+        &PackOptions {
+            encrypt: true,
+            cipher: StreamCipher::Arx,
+            seed: Some(0xD110_2026),
+            allow_expansion: false,
+            level: CompressionLevel::Hc,
+            bcj: true,
+            keep_resources: true,
+            preserve_overlay: true,
+            runtime_integrity: true,
+            wipe_packed: true,
+        },
+    )
+    .expect("pack cdylib dll");
+    assert!(rep.is_dll);
+    assert!(rep.packed_size < rep.original_size);
+    assert!(rep.checksum_valid);
+    fs::write(&packed_dll, &packed_bytes).expect("write packed dll");
+
+    let (restored, unp) = unpack_pe(&packed_bytes).expect("lossless unpack dll");
+    assert!(unp.integrity_verified);
+    assert_eq!(restored, orig_bytes);
+
+    let mut bad_dll = packed_bytes.clone();
+    let pe_bad = ParsedPe64::parse(&bad_dll).expect("parse packed dll");
+    let stub_sec = pe_bad
+        .sections
+        .iter()
+        .find(|s| s.name == ".kiwip1")
+        .unwrap();
+    bad_dll[stub_sec.raw_offset as usize + 144] ^= 0x80;
+    fs::write(&tampered_dll, &bad_dll).expect("write tampered dll");
+
+    let host_code = r#"
+use std::ffi::CString;
+use std::thread;
+
+type HModule = *mut core::ffi::c_void;
+type FarProc = *const core::ffi::c_void;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryA(name: *const i8) -> HModule;
+    fn GetProcAddress(module: HModule, name: *const i8) -> FarProc;
+    fn FreeLibrary(module: HModule) -> i32;
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let good_path = CString::new(args[1].as_str()).unwrap();
+    let bad_path = CString::new(args[2].as_str()).unwrap();
+
+    unsafe {
+        let bad_mod = LoadLibraryA(bad_path.as_ptr());
+        assert!(bad_mod.is_null(), "tampered dll must fail LoadLibraryA cleanly");
+
+        let hmod = LoadLibraryA(good_path.as_ptr());
+        assert!(!hmod.is_null(), "packed dll LoadLibraryA failed");
+
+        let p_add = GetProcAddress(hmod, b"kiwi_add\0".as_ptr() as *const i8);
+        let p_tls = GetProcAddress(hmod, b"kiwi_tls_step\0".as_ptr() as *const i8);
+        let p_unw = GetProcAddress(hmod, b"kiwi_unwind_check\0".as_ptr() as *const i8);
+        assert!(!p_add.is_null() && !p_tls.is_null() && !p_unw.is_null());
+
+        let f_add: extern "C" fn(u64, u64) -> u64 = core::mem::transmute(p_add);
+        let f_tls: extern "C" fn(u64) -> u64 = core::mem::transmute(p_tls);
+        let f_unw: extern "C" fn() -> u32 = core::mem::transmute(p_unw);
+
+        let sum = f_add(1337, 42);
+        let unw = f_unw();
+        let main_tls = f_tls(7);
+
+        let f_tls_addr = p_tls as usize;
+        let worker_tls = thread::spawn(move || {
+            let f: extern "C" fn(u64) -> u64 = core::mem::transmute(f_tls_addr);
+            f(99)
+        })
+        .join()
+        .unwrap();
+
+        let freed = FreeLibrary(hmod);
+        assert_ne!(freed, 0);
+        println!("dll_ok sum={sum} unw={unw} mtls={main_tls:x} wtls={worker_tls:x}");
+    }
+}
+"#;
+    fs::write(&host_src, host_code).expect("write host source");
+
+    let compile_host = Command::new("rustc")
+        .args(["-O", "-o"])
+        .arg(&host_exe)
+        .arg(&host_src)
+        .output()
+        .expect("compile host loader");
+    assert!(
+        compile_host.status.success(),
+        "rustc host failed: {}",
+        String::from_utf8_lossy(&compile_host.stderr)
+    );
+
+    let run_host = Command::new(&host_exe)
+        .arg(&packed_dll)
+        .arg(&tampered_dll)
+        .output()
+        .expect("run host loader");
+    assert!(
+        run_host.status.success(),
+        "packed dll host failed {:?}: stdout={} stderr={}",
+        run_host.status.code(),
+        String::from_utf8_lossy(&run_host.stdout),
+        String::from_utf8_lossy(&run_host.stderr)
+    );
+    let out = String::from_utf8_lossy(&run_host.stdout);
+    assert!(
+        out.contains("dll_ok sum=64599 unw=1 mtls=10002007 wtls=10002063"),
+        "unexpected dll host output: {out}"
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }

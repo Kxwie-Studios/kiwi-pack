@@ -1,4 +1,4 @@
-use crate::CompressionLevel;
+use crate::{CompressionLevel, StreamCipher};
 
 const FAST_HASH_BITS: usize = 14;
 const FAST_HASH_SIZE: usize = 1 << FAST_HASH_BITS;
@@ -15,6 +15,13 @@ pub const LCG_MULT: u64 = 6_364_136_223_846_793_005;
 pub const LCG_ADD: u64 = 1_442_695_040_888_963_407;
 pub const SEC_KEY_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
 
+pub const SM_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+pub const SM_MUL1: u64 = 0xBF58_476D_1CE4_E5B9;
+pub const SM_MUL2: u64 = 0x94D0_49BB_1331_11EB;
+
+pub const FNV64_OFFSET: u64 = 0xCBF2_9CE4_8422_2325;
+pub const FNV64_PRIME: u64 = 0x0000_0100_0000_01B3;
+
 pub fn section_stream_key(master_key: u64, section_index: u64) -> u64 {
     master_key ^ section_index.wrapping_mul(SEC_KEY_MIX)
 }
@@ -25,6 +32,33 @@ pub fn apply_stream_mask(buf: &mut [u8], seed: u64) {
         state = state.wrapping_mul(LCG_MULT).wrapping_add(LCG_ADD);
         *byte ^= (state >> 56) as u8;
     }
+}
+
+pub fn apply_arx_stream_mask(buf: &mut [u8], seed: u64) {
+    let mut state = seed;
+    for byte in buf.iter_mut() {
+        state = state.wrapping_add(SM_GAMMA);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(SM_MUL1);
+        z = (z ^ (z >> 27)).wrapping_mul(SM_MUL2);
+        z ^= z >> 31;
+        *byte ^= z as u8;
+    }
+}
+
+pub fn apply_cipher_mask(buf: &mut [u8], seed: u64, cipher: StreamCipher) {
+    match cipher {
+        StreamCipher::Lcg => apply_stream_mask(buf, seed),
+        StreamCipher::Arx => apply_arx_stream_mask(buf, seed),
+    }
+}
+
+pub fn fnv1a_64_update(mut state: u64, data: &[u8]) -> u64 {
+    for &b in data {
+        state ^= u64::from(b);
+        state = state.wrapping_mul(FNV64_PRIME);
+    }
+    state
 }
 
 pub fn bcj_x64_encode(buf: &mut [u8]) {
@@ -57,6 +91,52 @@ pub fn bcj_x64_decode(buf: &mut [u8]) {
             let rel = abs.wrapping_sub((i + 5) as i32);
             buf[i + 1..i + 5].copy_from_slice(&rel.to_le_bytes());
             i += 5;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+pub fn bcj_x64_jcc_encode(buf: &mut [u8]) {
+    if buf.len() < 5 {
+        return;
+    }
+    let len = buf.len();
+    let mut i = 0usize;
+    while i + 5 <= len {
+        if (buf[i] & 0xFE) == 0xE8 {
+            let rel = i32::from_le_bytes([buf[i + 1], buf[i + 2], buf[i + 3], buf[i + 4]]);
+            let abs = rel.wrapping_add((i + 5) as i32);
+            buf[i + 1..i + 5].copy_from_slice(&abs.to_le_bytes());
+            i += 5;
+        } else if buf[i] == 0x0F && i + 6 <= len && (buf[i + 1] & 0xF0) == 0x80 {
+            let rel = i32::from_le_bytes([buf[i + 2], buf[i + 3], buf[i + 4], buf[i + 5]]);
+            let abs = rel.wrapping_add((i + 6) as i32);
+            buf[i + 2..i + 6].copy_from_slice(&abs.to_le_bytes());
+            i += 6;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+pub fn bcj_x64_jcc_decode(buf: &mut [u8]) {
+    if buf.len() < 5 {
+        return;
+    }
+    let len = buf.len();
+    let mut i = 0usize;
+    while i + 5 <= len {
+        if (buf[i] & 0xFE) == 0xE8 {
+            let abs = i32::from_le_bytes([buf[i + 1], buf[i + 2], buf[i + 3], buf[i + 4]]);
+            let rel = abs.wrapping_sub((i + 5) as i32);
+            buf[i + 1..i + 5].copy_from_slice(&rel.to_le_bytes());
+            i += 5;
+        } else if buf[i] == 0x0F && i + 6 <= len && (buf[i + 1] & 0xF0) == 0x80 {
+            let abs = i32::from_le_bytes([buf[i + 2], buf[i + 3], buf[i + 4], buf[i + 5]]);
+            let rel = abs.wrapping_sub((i + 6) as i32);
+            buf[i + 2..i + 6].copy_from_slice(&rel.to_le_bytes());
+            i += 6;
         } else {
             i += 1;
         }

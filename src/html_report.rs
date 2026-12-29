@@ -1,4 +1,4 @@
-use crate::{CompressionLevel, PackReport};
+use crate::{CompressionLevel, PackReport, StreamCipher};
 
 fn perm_label(win_protect: u32) -> &'static str {
     match win_protect {
@@ -114,6 +114,8 @@ pub fn render_pack_report_html(input_name: &str, report: &PackReport) -> String 
         let prot = perm_label(s.win_protect);
         let method = if s.stored_raw {
             "STORED".to_string()
+        } else if s.bcj_jcc_filtered {
+            format!("{algo}+BCJ+Jcc")
         } else if s.bcj_filtered {
             format!("{algo}+BCJ")
         } else {
@@ -134,12 +136,31 @@ pub fn render_pack_report_html(input_name: &str, report: &PackReport) -> String 
         ));
     }
 
-    let mut flags: Vec<&str> = vec![algo, "W^X"];
-    if report.bcj_enabled {
+    let mut flags: Vec<&str> = vec![
+        if report.is_dll {
+            "PE32+ DLL"
+        } else {
+            "PE32+ EXE"
+        },
+        algo,
+        "W^X",
+    ];
+    if report.bcj_jcc_enabled {
+        flags.push("BCJ+Jcc");
+    } else if report.bcj_enabled {
         flags.push("BCJ-x64");
     }
     if report.encrypted {
-        flags.push("Stream-XOR");
+        match report.cipher {
+            Some(StreamCipher::Lcg) => flags.push("LCG-XOR"),
+            _ => flags.push("SplitMix64-ARX"),
+        }
+    }
+    if report.runtime_integrity {
+        flags.push("FNV1a-64");
+    }
+    if report.wipe_packed {
+        flags.push("Wipe-.kiwipd");
     }
     if report.aslr_enabled {
         flags.push("ASLR");
@@ -188,7 +209,7 @@ table.grid td{{padding:5px 10px;border-bottom:1px solid rgba(37,42,53,.65);font-
 .mono{{font-family:var(--mono);font-size:11px}}.num{{text-align:right;font-family:var(--mono);font-size:11px}}
 .foot{{padding:8px 12px;background:var(--panel);font-family:var(--mono);font-size:10.5px;color:var(--ink3);line-height:1.7;word-break:break-all}}
 </style></head><body><div class=\"wrap\">
-<div class=\"bar\"><div><strong>kiwi-pack 1.2.0</strong> &middot; {} <span class=\"muted\">({})</span></div><div class=\"dim\">{}</div></div>
+<div class=\"bar\"><div><strong>kiwi-pack {}</strong> &middot; {} <span class=\"muted\">({})</span></div><div class=\"dim\">{}</div></div>
 <table class=\"meta-tbl\">
 <tr><td><span class=\"mk\">Size</span>{:.1} KB &rarr; <span class=\"good\">{:.1} KB</span> ({:.1}%, {:+} B)</td><td><span class=\"mk\">Entry</span>0x{:08x} &rarr; 0x{:08x}</td><td><span class=\"mk\">Stub</span>{} B (x86_64 PIC)</td></tr>
 <tr><td><span class=\"mk\">pe-lens</span>{}</td><td><span class=\"mk\">CheckSum</span><span class=\"good\">{}</span></td><td><span class=\"mk\">Extras</span>rsrc={} B &middot; overlay={} B</td></tr>
@@ -199,6 +220,7 @@ table.grid td{{padding:5px 10px;border-bottom:1px solid rgba(37,42,53,.65);font-
 <div class=\"foot\">Orig BLAKE3 &nbsp;&nbsp;: {}<br/>Packed BLAKE3 : {}<br/>Packed SHA-256: {}</div>
 </div></body></html>",
         esc(input_name),
+        env!("CARGO_PKG_VERSION"),
         esc(input_name),
         esc(&sec_names),
         esc(&flags.join(" · ")),

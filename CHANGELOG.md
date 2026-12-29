@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.3.0
+
+- Added PE32+ DLL packing (`IMAGE_FILE_DLL` / `FLAG_IS_DLL`): preserves `(hinstDLL, fdwReason, lpvReserved)` across stub execution, guards unpacking with an atomic `lock cmpxchg` once-flag in `.kiwipd` so `DLL_THREAD_ATTACH` and `DLL_PROCESS_DETACH` forward straight to `DllMain`, supports zero-OEP export DLLs, and returns `FALSE` cleanly from `DllMain` on tamper or unpack failure instead of terminating the host process.
+- Expanded adaptive x86_64 BCJ filtering (`SEC_FLAG_BCJ_JCC` / `FLAG_BCJ_JCC`) to handle both `E8`/`E9` call/jump and `0F 80..8F` near conditional `Jcc rel32` displacements, automatically choosing whichever of `BCJ+Jcc`, `BCJ`, or plain LZ4 produces the smallest compressed section.
+- Added a 64-bit SplitMix64-ARX nonlinear stream cipher (`--cipher arx|lcg`, defaulting to `arx` with `--encrypt` while remaining backward-compatible with legacy LCG-masked v1.0-v1.2 binaries on `unpack`/`verify`).
+- Added runtime 64-bit FNV-1a payload integrity verification (`FLAG_RUNTIME_HASH`, enabled by default with `--no-runtime-hash` override) inside the `.kiwip1` stub before relocations and OEP transfer (`ExitProcess(0xC0000022)` on EXEs, `FALSE` on DLLs), plus optional post-unpack `.kiwipd` compressed-blob scrubbing (`--wipe-packed` / `rep stosb`).
+- Added `kiwi-pack bench <sample.exe|dll> [--json]` and a matching Benchmarks tab (`POST /api/bench`), cipher/integrity/wipe controls, `.dll` upload/download handling, and dynamic `CARGO_PKG_VERSION` labels in the desktop workbench UI and HTML report.
+
 ## v1.2.0
 
 - Added reversible x86_64 BCJ (`E8`/`E9` relative-to-absolute branch) pre-compression filter (`SEC_FLAG_BCJ` / `FLAG_BCJ_X64`, enabled by default with `--no-bcj` override) plus an in-place x64 BCJ decoder inside the `.kiwip1` unpacker stub, selecting BCJ per executable section only when it strictly improves compressed size.

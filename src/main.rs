@@ -2,14 +2,15 @@
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 
+use kiwi_pack::bench::bench_pe;
 use kiwi_pack::diff::diff_pe_bytes;
 use kiwi_pack::html_report::render_pack_report_html;
 use kiwi_pack::packer::{inspect_packed, pack_pe, unpack_pe, verify_packed};
 use kiwi_pack::server::run_ui_server;
-use kiwi_pack::{CompressionLevel, PackOptions};
+use kiwi_pack::{CompressionLevel, PackOptions, StreamCipher};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -27,6 +28,7 @@ fn main() {
         "info" => cmd_info(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
         "diff" => cmd_diff(&args[1..]),
+        "bench" => cmd_bench(&args[1..]),
         other => {
             eprintln!("unknown subcommand: {other}");
             print_help();
@@ -37,20 +39,29 @@ fn main() {
 
 fn print_help() {
     println!(
-        "kiwi-pack {} - Transparent W^X PE32+ executable compressor and static unpacker
+        "kiwi-pack {} - Transparent W^X PE32+ executable/DLL compressor and static unpacker
 
 USAGE:
   kiwi-pack                                  Launch local desktop workbench UI
-  kiwi-pack ui [sample.exe] [--port N] [--browser] [--no-open]
-  kiwi-pack pack <in.exe> --out <packed.exe> [--level fast|hc] [--no-bcj] [--encrypt] [--seed N]
-                 [--no-resources] [--no-overlay] [--no-expand] [--force] [--verify]
-                 [--report report.html] [--json]
-  kiwi-pack unpack <packed.exe> --out <restored.exe> [--json]
-  kiwi-pack info <packed.exe> [--json]
-  kiwi-pack verify <packed.exe> [--json]
-  kiwi-pack diff <orig.exe> <packed.exe> [--json]",
+  kiwi-pack ui [sample.exe|dll] [--port N] [--browser] [--no-open]
+  kiwi-pack pack <in.exe|dll> --out <packed.exe|dll> [--level fast|hc] [--no-bcj]
+                 [--encrypt] [--cipher arx|lcg] [--seed N] [--no-runtime-hash]
+                 [--wipe-packed] [--no-resources] [--no-overlay] [--no-expand]
+                 [--force] [--verify] [--report report.html] [--json]
+  kiwi-pack unpack <packed.exe|dll> --out <restored.exe|dll> [--json]
+  kiwi-pack info <packed.exe|dll> [--json]
+  kiwi-pack verify <packed.exe|dll> [--json]
+  kiwi-pack diff <orig.exe|dll> <packed.exe|dll> [--json]
+  kiwi-pack bench <sample.exe|dll> [--json]",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn default_pe_ext(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("dll") => "dll",
+        _ => "exe",
+    }
 }
 
 fn cmd_ui(args: &[String]) {
@@ -99,18 +110,21 @@ fn require_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> &'a str {
 
 fn cmd_pack(args: &[String]) {
     let Some(input) = args.first().map(PathBuf::from) else {
-        eprintln!("usage: kiwi-pack pack <in.exe> --out <packed.exe> [options]");
+        eprintln!("usage: kiwi-pack pack <in.exe|dll> --out <packed.exe|dll> [options]");
         process::exit(2);
     };
 
     let mut out_path: Option<PathBuf> = None;
     let mut report_html: Option<PathBuf> = None;
     let mut encrypt = false;
+    let mut cipher = StreamCipher::Arx;
     let mut seed: Option<u64> = None;
     let mut level = CompressionLevel::Hc;
     let mut bcj = true;
     let mut keep_resources = true;
     let mut preserve_overlay = true;
+    let mut runtime_integrity = true;
+    let mut wipe_packed = false;
     let mut allow_expansion = true;
     let mut verify_after = false;
     let mut as_json = false;
@@ -135,6 +149,28 @@ fn cmd_pack(args: &[String]) {
                     }
                 };
             }
+            "--cipher" => {
+                let raw = require_arg(args, &mut i, "--cipher");
+                match raw {
+                    "arx" => {
+                        encrypt = true;
+                        cipher = StreamCipher::Arx;
+                    }
+                    "lcg" => {
+                        encrypt = true;
+                        cipher = StreamCipher::Lcg;
+                    }
+                    "none" => {
+                        encrypt = false;
+                    }
+                    other => {
+                        eprintln!(
+                            "error: invalid --cipher '{other}' (expected 'arx', 'lcg', or 'none')"
+                        );
+                        process::exit(2);
+                    }
+                }
+            }
             "--bcj" => bcj = true,
             "--no-bcj" => bcj = false,
             "--encrypt" => encrypt = true,
@@ -148,6 +184,9 @@ fn cmd_pack(args: &[String]) {
                     }
                 }
             }
+            "--runtime-hash" => runtime_integrity = true,
+            "--no-runtime-hash" => runtime_integrity = false,
+            "--wipe-packed" => wipe_packed = true,
             "--keep-resources" => keep_resources = true,
             "--no-resources" => keep_resources = false,
             "--keep-overlay" => preserve_overlay = true,
@@ -169,7 +208,8 @@ fn cmd_pack(args: &[String]) {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "out".to_string());
-        input.with_file_name(format!("{stem}.packed.exe"))
+        let ext = default_pe_ext(&input);
+        input.with_file_name(format!("{stem}.packed.{ext}"))
     });
 
     let bytes = match fs::read(&input) {
@@ -182,12 +222,15 @@ fn cmd_pack(args: &[String]) {
 
     let opts = PackOptions {
         encrypt,
+        cipher,
         seed,
         allow_expansion,
         level,
         bcj,
         keep_resources,
         preserve_overlay,
+        runtime_integrity,
+        wipe_packed,
     };
 
     match pack_pe(&bytes, &opts) {
@@ -224,19 +267,38 @@ fn cmd_pack(args: &[String]) {
                     .map(|s| s.name.as_str())
                     .collect::<Vec<_>>()
                     .join("/");
-                println!("Packed {} -> {}", input.display(), out_path.display());
+                let kind = if report.is_dll {
+                    "PE32+ DLL"
+                } else {
+                    "PE32+ EXE"
+                };
+                let cipher_str = match report.cipher {
+                    Some(StreamCipher::Arx) => "arx",
+                    Some(StreamCipher::Lcg) => "lcg",
+                    None => "off",
+                };
                 println!(
-                    "Size    : {} -> {} bytes ({:.1}%, level={:?}, bcj={}, encrypt={})",
+                    "Packed ({kind}) {} -> {}",
+                    input.display(),
+                    out_path.display()
+                );
+                println!(
+                    "Size    : {} -> {} bytes ({:.1}%, level={:?}, bcj={}, jcc={}, cipher={}, wipe={})",
                     report.original_size,
                     report.packed_size,
                     report.ratio_pct,
                     report.compression_level,
                     report.bcj_enabled,
-                    report.encrypted
+                    report.bcj_jcc_enabled,
+                    cipher_str,
+                    report.wipe_packed
                 );
                 println!(
-                    "Stub    : OEP 0x{:08x} -> Stub 0x{:08x} ({} B, W^X {sec_names})",
-                    report.original_oep_rva, report.stub_entry_rva, report.stub_code_size
+                    "Stub    : OEP 0x{:08x} -> Stub 0x{:08x} ({} B, W^X {sec_names}, fnv64=0x{:016x})",
+                    report.original_oep_rva,
+                    report.stub_entry_rva,
+                    report.stub_code_size,
+                    report.runtime_fnv64
                 );
                 if let (Some(score), Some(verdict)) =
                     (&report.pe_lens_score, &report.pe_lens_verdict)
@@ -264,7 +326,7 @@ fn cmd_pack(args: &[String]) {
 
 fn cmd_unpack(args: &[String]) {
     let Some(input) = args.first().map(PathBuf::from) else {
-        eprintln!("usage: kiwi-pack unpack <packed.exe> --out <restored.exe> [--json]");
+        eprintln!("usage: kiwi-pack unpack <packed.exe|dll> --out <restored.exe|dll> [--json]");
         process::exit(2);
     };
     let mut out_path: Option<PathBuf> = None;
@@ -283,7 +345,8 @@ fn cmd_unpack(args: &[String]) {
         }
         i += 1;
     }
-    let out_path = out_path.unwrap_or_else(|| PathBuf::from("restored.exe"));
+    let out_path =
+        out_path.unwrap_or_else(|| PathBuf::from(format!("restored.{}", default_pe_ext(&input))));
     let bytes = match fs::read(&input) {
         Ok(b) => b,
         Err(err) => {
@@ -319,7 +382,7 @@ fn cmd_unpack(args: &[String]) {
 
 fn cmd_info(args: &[String]) {
     let Some(input) = args.first().map(PathBuf::from) else {
-        eprintln!("usage: kiwi-pack info <packed.exe> [--json]");
+        eprintln!("usage: kiwi-pack info <packed.exe|dll> [--json]");
         process::exit(2);
     };
     let mut as_json = false;
@@ -347,20 +410,32 @@ fn cmd_info(args: &[String]) {
                     serde_json::to_string_pretty(&info).unwrap_or_else(|_| "{}".to_string())
                 );
             } else {
+                let cipher_str = match info.cipher {
+                    Some(StreamCipher::Arx) => "arx",
+                    Some(StreamCipher::Lcg) => "lcg",
+                    None => "off",
+                };
                 println!(
-                    "Magic={} Encrypted={} LZ4HC={} BCJ={} Resources={} Overlay={}B Sections={} Stub={}B",
+                    "Magic={} Type={} Cipher={} LZ4HC={} BCJ={} Jcc={} FNV64={} Wipe={} Resources={} Overlay={}B Sections={} Stub={}B",
                     info.magic,
-                    info.encrypted,
+                    if info.is_dll { "DLL" } else { "EXE" },
+                    cipher_str,
                     info.lz4_hc,
                     info.bcj_enabled,
+                    info.bcj_jcc_enabled,
+                    info.runtime_integrity,
+                    info.wipe_packed,
                     info.resources_preserved,
                     info.overlay_size,
                     info.section_count,
                     info.stub_code_size
                 );
                 println!(
-                    "OEP=0x{:08x} StubEP=0x{:08x} OrigBase=0x{:016x}",
-                    info.orig_oep_rva, info.stub_entry_rva, info.orig_image_base
+                    "OEP=0x{:08x} StubEP=0x{:08x} OrigBase=0x{:016x} RuntimeFNV64=0x{:016x}",
+                    info.orig_oep_rva,
+                    info.stub_entry_rva,
+                    info.orig_image_base,
+                    info.runtime_fnv64
                 );
                 println!(
                     "Size={} -> {} bytes ({:.1}%) OrigBLAKE3={}",
@@ -377,7 +452,7 @@ fn cmd_info(args: &[String]) {
 
 fn cmd_verify(args: &[String]) {
     let Some(input) = args.first().map(PathBuf::from) else {
-        eprintln!("usage: kiwi-pack verify <packed.exe> [--json]");
+        eprintln!("usage: kiwi-pack verify <packed.exe|dll> [--json]");
         process::exit(2);
     };
     let mut as_json = false;
@@ -420,7 +495,7 @@ fn cmd_verify(args: &[String]) {
 
 fn cmd_diff(args: &[String]) {
     if args.len() < 2 {
-        eprintln!("usage: kiwi-pack diff <orig.exe> <packed.exe> [--json]");
+        eprintln!("usage: kiwi-pack diff <orig.exe|dll> <packed.exe|dll> [--json]");
         process::exit(2);
     }
     let orig_path = PathBuf::from(&args[0]);
@@ -492,6 +567,76 @@ fn cmd_diff(args: &[String]) {
                         d.name, d.orig_rva, d.orig_size, d.packed_rva, d.packed_size
                     );
                 }
+            }
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            process::exit(1);
+        }
+    }
+}
+
+fn cmd_bench(args: &[String]) {
+    let Some(input) = args.first().map(PathBuf::from) else {
+        eprintln!("usage: kiwi-pack bench <sample.exe|dll> [--json]");
+        process::exit(2);
+    };
+    let mut as_json = false;
+    for flag in &args[1..] {
+        match flag.as_str() {
+            "--json" => as_json = true,
+            unknown => {
+                eprintln!("error: unknown flag '{unknown}'");
+                process::exit(2);
+            }
+        }
+    }
+    let bytes = match fs::read(&input) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("failed reading {}: {err}", input.display());
+            process::exit(1);
+        }
+    };
+    match bench_pe(&bytes) {
+        Ok(rep) => {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                println!(
+                    "Target : {} ({} B, {}, entropy={:.3})",
+                    input.display(),
+                    rep.input_size,
+                    if rep.is_dll { "PE32+ DLL" } else { "PE32+ EXE" },
+                    rep.orig_entropy
+                );
+                println!(
+                    "{:<18} {:>10} {:>7} {:>8} {:>9} {:>7} {:>8}",
+                    "Preset", "Packed", "Ratio", "Pack ms", "Verify ms", "Ent.", "pe-lens"
+                );
+                for e in &rep.entries {
+                    let score = match (e.pe_lens_score, &e.pe_lens_verdict) {
+                        (Some(s), Some(v)) => format!("{s} {v}"),
+                        _ => "n/a".to_string(),
+                    };
+                    println!(
+                        "{:<18} {:>10} {:>6.1}% {:>8.1} {:>9.1} {:>7.3} {:>8}",
+                        e.preset,
+                        e.packed_size,
+                        e.ratio_pct,
+                        e.pack_ms,
+                        e.verify_ms,
+                        e.entropy,
+                        score
+                    );
+                }
+                println!(
+                    "Best   : {} ({} B, {:.1}%)",
+                    rep.best_preset, rep.best_size, rep.best_ratio_pct
+                );
             }
         }
         Err(err) => {

@@ -65,8 +65,8 @@ impl X64Asm {
 
     pub fn finish(mut self) -> Result<Vec<u8>, String> {
         for f in self.fixups {
-            let target = self.labels[f.label.0]
-                .ok_or_else(|| format!("Unbound label {}", f.label.0))?;
+            let target =
+                self.labels[f.label.0].ok_or_else(|| format!("Unbound label {}", f.label.0))?;
             let rel = (target as isize - f.next_ip as isize) as i32;
             self.code[f.patch_offset..f.patch_offset + 4].copy_from_slice(&rel.to_le_bytes());
         }
@@ -75,11 +75,8 @@ impl X64Asm {
 
     fn emit_rex(&mut self, w: bool, r: bool, x: bool, b: bool) {
         if w || r || x || b {
-            let v = 0x40
-                | (u8::from(w) << 3)
-                | (u8::from(r) << 2)
-                | (u8::from(x) << 1)
-                | u8::from(b);
+            let v =
+                0x40 | (u8::from(w) << 3) | (u8::from(r) << 2) | (u8::from(x) << 1) | u8::from(b);
             self.code.push(v);
         }
     }
@@ -114,7 +111,11 @@ impl X64Asm {
     }
 
     fn emit_modrm_base_index(&mut self, reg_field: u8, base: Reg, index: Reg) {
-        assert_ne!(index, Reg::Rsp, "RSP cannot be encoded as SIB index register");
+        assert_ne!(
+            index,
+            Reg::Rsp,
+            "RSP cannot be encoded as SIB index register"
+        );
         let r = (reg_field & 7) << 3;
         let sib = (index.low() << 3) | base.low();
         if base.low() == 5 {
@@ -289,7 +290,11 @@ impl X64Asm {
     }
 
     pub fn sub_mr32_sib_disp8(&mut self, base: Reg, index: Reg, disp: i8, src: Reg) {
-        assert_ne!(index, Reg::Rsp, "RSP cannot be encoded as SIB index register");
+        assert_ne!(
+            index,
+            Reg::Rsp,
+            "RSP cannot be encoded as SIB index register"
+        );
         self.emit_rex(false, src.hi(), index.hi(), base.hi());
         self.code.push(0x29);
         self.code.push(0x40 | (src.low() << 3) | 4);

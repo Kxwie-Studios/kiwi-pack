@@ -28,7 +28,10 @@ pub const IAT_GET_PROC_ADDR: i32 = 8;
 pub const IAT_VIRTUAL_PROTECT: i32 = 16;
 pub const IAT_EXIT_PROCESS: i32 = 24;
 
-pub fn build_x64_unpacker_stub(stub_section_rva: u32, stub_entry_rva: u32) -> Result<Vec<u8>, String> {
+pub fn build_x64_unpacker_stub(
+    stub_section_rva: u32,
+    stub_entry_rva: u32,
+) -> Result<Vec<u8>, String> {
     let mut a = X64Asm::new();
 
     a.push(Rbx);

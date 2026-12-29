@@ -238,7 +238,9 @@ fn cmd_pack(args: &[String]) {
                     "Stub    : OEP 0x{:08x} -> Stub 0x{:08x} ({} B, W^X {sec_names})",
                     report.original_oep_rva, report.stub_entry_rva, report.stub_code_size
                 );
-                if let (Some(score), Some(verdict)) = (&report.pe_lens_score, &report.pe_lens_verdict) {
+                if let (Some(score), Some(verdict)) =
+                    (&report.pe_lens_score, &report.pe_lens_verdict)
+                {
                     println!(
                         "Checks  : pe-lens={score}/100 ({verdict}) checksum={} rsrc={} tls={} overlay={}B",
                         report.checksum_valid,
@@ -247,7 +249,10 @@ fn cmd_pack(args: &[String]) {
                         report.overlay_bytes
                     );
                 }
-                println!("BLAKE3  : orig={} packed={}", report.original_blake3, report.packed_blake3);
+                println!(
+                    "BLAKE3  : orig={} packed={}",
+                    report.original_blake3, report.packed_blake3
+                );
             }
         }
         Err(err) => {

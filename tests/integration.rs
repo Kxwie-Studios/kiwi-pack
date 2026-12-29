@@ -7,7 +7,9 @@ use kiwi_pack::compress::{
 };
 use kiwi_pack::diff::diff_pe_bytes;
 use kiwi_pack::html_report::render_pack_report_html;
-use kiwi_pack::packer::{disassemble_packed_stub, inspect_packed, pack_pe, unpack_pe, verify_packed};
+use kiwi_pack::packer::{
+    disassemble_packed_stub, inspect_packed, pack_pe, unpack_pe, verify_packed,
+};
 use kiwi_pack::pe::{
     write_u16_le, write_u32_le, write_u64_le, ParsedPe64, DIR_BASERELOC, DIR_RESOURCE,
     IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE, IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY,
@@ -65,8 +67,11 @@ fn local_ui_server_enforces_loopback_host_csp_and_csrf() {
     {
         let mut s = TcpStream::connect(addr).unwrap();
         s.write_all(
-            format!("POST /api/pack HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", addr.port())
-                .as_bytes(),
+            format!(
+                "POST /api/pack HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                addr.port()
+            )
+            .as_bytes(),
         )
         .unwrap();
         let mut resp = String::new();
@@ -116,8 +121,7 @@ fn lz4_fast_hc_and_stream_cipher_round_trip() {
     for (idx, data) in cases.iter().enumerate() {
         for level in [CompressionLevel::Fast, CompressionLevel::Hc] {
             let mut comp = lz4_compress_block_with_level(data, level);
-            let decomp =
-                lz4_decompress_block(&comp, data.len()).expect("lz4 decode should match");
+            let decomp = lz4_decompress_block(&comp, data.len()).expect("lz4 decode should match");
             assert_eq!(&decomp, data, "lz4 {level:?} mismatch on case {idx}");
 
             let key = section_stream_key(0xCAFE_BABE_1234_5678, idx as u64);
@@ -268,7 +272,11 @@ fn header_edge_cases_force_integrity_non_aslr_compact_dirs_and_rsrc() {
     let mut non_aslr = build_synthetic_pe64();
     let coff = 0x84;
     let opt = 0x98;
-    write_u16_le(&mut non_aslr, coff + 18, 0x0022 | IMAGE_FILE_RELOCS_STRIPPED);
+    write_u16_le(
+        &mut non_aslr,
+        coff + 18,
+        0x0022 | IMAGE_FILE_RELOCS_STRIPPED,
+    );
     write_u16_le(
         &mut non_aslr,
         opt + 70,
@@ -322,9 +330,7 @@ fn header_edge_cases_force_integrity_non_aslr_compact_dirs_and_rsrc() {
     let pp = ParsedPe64::parse(&rsrc_packed).expect("parse packed rsrc");
     assert_ne!(pp.data_dirs[DIR_RESOURCE].rva, 0);
     assert!(pp.sections.iter().any(|s| s.name == ".kiwipr"));
-    assert!(rsrc_packed
-        .windows(manifest.len())
-        .any(|w| w == manifest));
+    assert!(rsrc_packed.windows(manifest.len()).any(|w| w == manifest));
     let (rsrc_restored, _) = unpack_pe(&rsrc_packed).expect("lossless unpack rsrc");
     assert_eq!(rsrc_restored, with_rsrc);
 }
@@ -373,11 +379,23 @@ fn cli_rejects_unknown_flags_and_supports_diff_verify_json() {
         .arg(&orig_p)
         .args(["--out"])
         .arg(&pack_p)
-        .args(["--level", "hc", "--encrypt", "--seed", "42", "--verify", "--report"])
+        .args([
+            "--level",
+            "hc",
+            "--encrypt",
+            "--seed",
+            "42",
+            "--verify",
+            "--report",
+        ])
         .arg(&html_p)
         .output()
         .expect("run cli pack");
-    assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
     assert!(html_p.exists());
 
     let ver = Command::new(bin)
@@ -543,7 +561,10 @@ fn main() {
         },
     )
     .expect("hc pack");
-    assert!(hc_rep.bcj_enabled, "BCJ should improve real x64 .text compression");
+    assert!(
+        hc_rep.bcj_enabled,
+        "BCJ should improve real x64 .text compression"
+    );
     assert!(
         hc_rep.packed_size < fast_rep.packed_size,
         "HC+BCJ ({}) should shrink vs Fast ({})",

@@ -68,9 +68,21 @@ impl SectionHeader {
     }
 
     pub fn perm_string(&self) -> String {
-        let r = if (self.characteristics & IMAGE_SCN_MEM_READ) != 0 { 'R' } else { '-' };
-        let w = if (self.characteristics & IMAGE_SCN_MEM_WRITE) != 0 { 'W' } else { '-' };
-        let x = if (self.characteristics & IMAGE_SCN_MEM_EXECUTE) != 0 { 'X' } else { '-' };
+        let r = if (self.characteristics & IMAGE_SCN_MEM_READ) != 0 {
+            'R'
+        } else {
+            '-'
+        };
+        let w = if (self.characteristics & IMAGE_SCN_MEM_WRITE) != 0 {
+            'W'
+        } else {
+            '-'
+        };
+        let x = if (self.characteristics & IMAGE_SCN_MEM_EXECUTE) != 0 {
+            'X'
+        } else {
+            '-'
+        };
         format!("{r}{w}{x}")
     }
 }
@@ -119,7 +131,9 @@ impl ParsedPe64 {
         let coff_offset = e_lfanew + 4;
         let machine = read_u16_le(data, coff_offset)?;
         if machine != IMAGE_FILE_MACHINE_AMD64 {
-            return Err(format!("Unsupported machine 0x{machine:04x} (only x86_64 PE32+ is supported)"));
+            return Err(format!(
+                "Unsupported machine 0x{machine:04x} (only x86_64 PE32+ is supported)"
+            ));
         }
         let num_sections = read_u16_le(data, coff_offset + 2)?;
         let size_of_optional_header = read_u16_le(data, coff_offset + 16)? as usize;
@@ -137,16 +151,18 @@ impl ParsedPe64 {
         let image_base = read_u64_le(data, optional_offset + 24)?;
         let raw_sec_align = read_u32_le(data, optional_offset + 32)?;
         let raw_file_align = read_u32_le(data, optional_offset + 36)?;
-        let file_alignment = if raw_file_align.is_power_of_two() && (0x200..=0x10000).contains(&raw_file_align) {
-            raw_file_align
-        } else {
-            0x200
-        };
-        let section_alignment = if raw_sec_align.is_power_of_two() && (0x200..=0x10_0000).contains(&raw_sec_align) {
-            raw_sec_align.max(file_alignment)
-        } else {
-            0x1000
-        };
+        let file_alignment =
+            if raw_file_align.is_power_of_two() && (0x200..=0x10000).contains(&raw_file_align) {
+                raw_file_align
+            } else {
+                0x200
+            };
+        let section_alignment =
+            if raw_sec_align.is_power_of_two() && (0x200..=0x10_0000).contains(&raw_sec_align) {
+                raw_sec_align.max(file_alignment)
+            } else {
+                0x1000
+            };
         let size_of_image = read_u32_le(data, optional_offset + 56)?;
         let size_of_headers = read_u32_le(data, optional_offset + 60)?;
         let checksum_offset = optional_offset + 64;
@@ -278,13 +294,12 @@ pub fn compute_pe_checksum(data: &[u8], checksum_field_offset: usize) -> u32 {
         } else {
             u64::from(data[idx])
         };
-        let hi = if idx + 1 >= data.len()
-            || (idx + 1 >= checksum_field_offset && idx + 1 < skip_end)
-        {
-            0
-        } else {
-            u64::from(data[idx + 1])
-        };
+        let hi =
+            if idx + 1 >= data.len() || (idx + 1 >= checksum_field_offset && idx + 1 < skip_end) {
+                0
+            } else {
+                u64::from(data[idx + 1])
+            };
         sum += lo | (hi << 8);
         sum = (sum & 0xFFFF) + (sum >> 16);
         idx += 2;
@@ -329,7 +344,9 @@ pub fn read_u32_le(data: &[u8], off: usize) -> Result<u32, String> {
 
 pub fn read_u64_le(data: &[u8], off: usize) -> Result<u64, String> {
     let s = data.get(off..off + 8).ok_or("Unexpected EOF reading u64")?;
-    Ok(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+    Ok(u64::from_le_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
 }
 
 pub fn write_u16_le(data: &mut [u8], off: usize, v: u16) {

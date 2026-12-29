@@ -91,9 +91,15 @@ fn parse_dir(
 
         if (data_or_sub & 0x8000_0000) != 0 {
             let sub_rel = (data_or_sub & 0x7FFF_FFFF) as usize;
-            if let Some(child) =
-                parse_dir(pe, input, rsrc_base, rsrc_len, sub_rel, depth + 1, total_bytes)
-            {
+            if let Some(child) = parse_dir(
+                pe,
+                input,
+                rsrc_base,
+                rsrc_len,
+                sub_rel,
+                depth + 1,
+                total_bytes,
+            ) {
                 if let ResNode::Dir(ref v) = child {
                     if !v.is_empty() {
                         entries.push((key, child));
@@ -209,7 +215,11 @@ impl RsrcBuilder {
         match child {
             ResNode::Dir(_) => {
                 let child_off = self.emit_node(child);
-                write_u32_le(&mut self.dirs_buf, link_off, (child_off as u32) | 0x8000_0000);
+                write_u32_le(
+                    &mut self.dirs_buf,
+                    link_off,
+                    (child_off as u32) | 0x8000_0000,
+                );
             }
             ResNode::Data(leaf) => {
                 let de_off = self.data_entries_buf.len();
@@ -218,7 +228,11 @@ impl RsrcBuilder {
                 self.payload_buf.resize(pay_off, 0);
                 self.payload_buf.extend_from_slice(&leaf.bytes);
 
-                write_u32_le(&mut self.data_entries_buf, de_off + 4, leaf.bytes.len() as u32);
+                write_u32_le(
+                    &mut self.data_entries_buf,
+                    de_off + 4,
+                    leaf.bytes.len() as u32,
+                );
                 write_u32_le(&mut self.data_entries_buf, de_off + 8, leaf.code_page);
                 self.data_entry_patches.push((de_off, pay_off));
                 self.dir_entry_data_patches.push((link_off, de_off));

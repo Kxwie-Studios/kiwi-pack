@@ -148,8 +148,7 @@ fn lz4_compress_fast(input: &[u8]) -> Vec<u8> {
         miss_count = 64;
         let offset = (ip - candidate) as u16;
         let mut match_len = MIN_MATCH;
-        while ip + match_len < match_limit
-            && input[candidate + match_len] == input[ip + match_len]
+        while ip + match_len < match_limit && input[candidate + match_len] == input[ip + match_len]
         {
             match_len += 1;
         }
@@ -196,7 +195,12 @@ impl HcState {
         }
     }
 
-    fn find_best_match(&mut self, input: &[u8], ip: usize, match_limit: usize) -> Option<(usize, usize)> {
+    fn find_best_match(
+        &mut self,
+        input: &[u8],
+        ip: usize,
+        match_limit: usize,
+    ) -> Option<(usize, usize)> {
         self.insert_up_to(input, ip);
         let mut cur = self.chain[ip & HC_CHAIN_MASK];
         let mut best_len = MIN_MATCH - 1;
@@ -304,7 +308,9 @@ fn emit_last_literals(out: &mut Vec<u8>, lits: &[u8]) {
 
 pub fn lz4_decompress_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
     if expected_len > MAX_DECOMPRESS_LEN {
-        return Err(format!("Requested LZ4 output size {expected_len} exceeds safety limit"));
+        return Err(format!(
+            "Requested LZ4 output size {expected_len} exceeds safety limit"
+        ));
     }
     if expected_len == 0 {
         return if src.is_empty() {
@@ -341,7 +347,9 @@ pub fn lz4_decompress_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, 
         if lit_len > expected_len.saturating_sub(out.len()) {
             return Err("LZ4 literal run exceeds expected output size".to_string());
         }
-        let lit_end = ip.checked_add(lit_len).ok_or("LZ4 literal slice overflow")?;
+        let lit_end = ip
+            .checked_add(lit_len)
+            .ok_or("LZ4 literal slice overflow")?;
         if lit_end > src.len() {
             return Err("Truncated LZ4 literal slice".to_string());
         }
@@ -358,7 +366,10 @@ pub fn lz4_decompress_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, 
         let offset = usize::from(u16::from_le_bytes([src[ip], src[ip + 1]]));
         ip += 2;
         if offset == 0 || offset > out.len() {
-            return Err(format!("Invalid LZ4 back-offset {offset} at out len {}", out.len()));
+            return Err(format!(
+                "Invalid LZ4 back-offset {offset} at out len {}",
+                out.len()
+            ));
         }
 
         let mut match_len = usize::from(token & 0x0F) + MIN_MATCH;

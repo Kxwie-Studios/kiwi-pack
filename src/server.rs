@@ -608,12 +608,22 @@ fn handle_client(
                 let _ = stream.write_all(html.as_bytes());
                 let _ = stream.flush();
             } else {
-                write_json_error(&mut stream, 404, "Pack a binary before exporting HTML report");
+                write_json_error(
+                    &mut stream,
+                    404,
+                    "Pack a binary before exporting HTML report",
+                );
             }
         }
         ("POST", "/api/shutdown") => {
             shutdown.store(true, Ordering::SeqCst);
-            write_response(&mut stream, 200, "OK", "application/json", br#"{"ok":true}"#);
+            write_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/json",
+                br#"{"ok":true}"#,
+            );
         }
         _ => write_response(&mut stream, 404, "Not Found", "text/plain", b"Not found"),
     }

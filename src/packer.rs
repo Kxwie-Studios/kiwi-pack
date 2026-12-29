@@ -171,7 +171,9 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
         return Err("Input PE has zero AddressOfEntryPoint".to_string());
     }
     if parsed.data_dirs[DIR_COM_DESCRIPTOR].rva != 0 {
-        return Err(".NET CLR assemblies are not supported by native PE32+ section packing".to_string());
+        return Err(
+            ".NET CLR assemblies are not supported by native PE32+ section packing".to_string(),
+        );
     }
     if parsed.sections.iter().any(|s| s.name == ".kiwip1") {
         return Err("Input PE is already packed with kiwi-pack".to_string());
@@ -231,7 +233,8 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
     };
 
     let mut sec_stats = Vec::with_capacity(parsed.sections.len());
-    let mut comp_blobs: Vec<(Vec<u8>, u32, u32, bool, bool)> = Vec::with_capacity(parsed.sections.len());
+    let mut comp_blobs: Vec<(Vec<u8>, u32, u32, bool, bool)> =
+        Vec::with_capacity(parsed.sections.len());
     let mut any_bcj = false;
 
     let orig_hdr_len = (parsed.size_of_headers as usize).min(input.len());
@@ -315,7 +318,13 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
             orig_entropy: orig_ent,
             packed_entropy: packed_ent,
         });
-        comp_blobs.push((payload, runtime_copy_len as u32, runtime_vsize, stored_raw, bcj_filtered));
+        comp_blobs.push((
+            payload,
+            runtime_copy_len as u32,
+            runtime_vsize,
+            stored_raw,
+            bcj_filtered,
+        ));
     }
 
     let mut orig_hdr_comp = lz4_compress_block_with_level(&input[..orig_hdr_len], opts.level);
@@ -364,7 +373,11 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
 
     let outer_reloc_off = align_up_usize(stub_sec.len(), 4);
     let outer_reloc_size = if has_aslr {
-        if static_tls.is_some() { 16usize } else { 12usize }
+        if static_tls.is_some() {
+            16usize
+        } else {
+            12usize
+        }
     } else {
         0usize
     };
@@ -412,9 +425,21 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
         data_sec.extend_from_slice(&tls.raw_bytes);
         let tmpl_end_rva = tmpl_rva + tls.raw_bytes.len() as u32;
 
-        write_u64_le(&mut data_sec, dir_off, parsed.image_base.wrapping_add(u64::from(tmpl_rva)));
-        write_u64_le(&mut data_sec, dir_off + 8, parsed.image_base.wrapping_add(u64::from(tmpl_end_rva)));
-        write_u64_le(&mut data_sec, dir_off + 16, parsed.image_base.wrapping_add(u64::from(outer_tls_idx_rva)));
+        write_u64_le(
+            &mut data_sec,
+            dir_off,
+            parsed.image_base.wrapping_add(u64::from(tmpl_rva)),
+        );
+        write_u64_le(
+            &mut data_sec,
+            dir_off + 8,
+            parsed.image_base.wrapping_add(u64::from(tmpl_end_rva)),
+        );
+        write_u64_le(
+            &mut data_sec,
+            dir_off + 16,
+            parsed.image_base.wrapping_add(u64::from(outer_tls_idx_rva)),
+        );
         write_u64_le(&mut data_sec, dir_off + 24, 0);
         write_u32_le(&mut data_sec, dir_off + 32, tls.size_of_zero_fill);
         write_u32_le(&mut data_sec, dir_off + 36, tls.characteristics);
@@ -422,9 +447,21 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
         if has_aslr {
             write_u32_le(&mut stub_sec, outer_reloc_off, data_sec_va);
             write_u32_le(&mut stub_sec, outer_reloc_off + 4, 16);
-            write_u16_le(&mut stub_sec, outer_reloc_off + 8, 0xA000 | (dir_off as u16));
-            write_u16_le(&mut stub_sec, outer_reloc_off + 10, 0xA000 | ((dir_off + 8) as u16));
-            write_u16_le(&mut stub_sec, outer_reloc_off + 12, 0xA000 | ((dir_off + 16) as u16));
+            write_u16_le(
+                &mut stub_sec,
+                outer_reloc_off + 8,
+                0xA000 | (dir_off as u16),
+            );
+            write_u16_le(
+                &mut stub_sec,
+                outer_reloc_off + 10,
+                0xA000 | ((dir_off + 8) as u16),
+            );
+            write_u16_le(
+                &mut stub_sec,
+                outer_reloc_off + 12,
+                0xA000 | ((dir_off + 16) as u16),
+            );
             write_u16_le(&mut stub_sec, outer_reloc_off + 14, 0);
         }
     } else if has_aslr {
@@ -560,19 +597,20 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
     let data_raw_off = out.len();
     out.extend_from_slice(&data_sec);
 
-    let (rsrc_vsize, rsrc_raw_size, rsrc_raw_off, final_image_size) =
-        if let Some(mut rsrc_bytes) = rsrc_sec_raw {
-            let vsize = rsrc_bytes.len() as u32;
-            let raw_sz = align_up_usize(rsrc_bytes.len(), file_align as usize);
-            rsrc_bytes.resize(raw_sz, 0);
-            let raw_off = out.len();
-            out.extend_from_slice(&rsrc_bytes);
-            let img_end = align_up_u32(rsrc_sec_va.saturating_add(vsize.max(1)), sec_align);
-            (vsize, raw_sz, raw_off, img_end)
-        } else {
-            let img_end = align_up_u32(data_sec_va.saturating_add(data_sec_vsize.max(1)), sec_align);
-            (0, 0, 0, img_end)
-        };
+    let (rsrc_vsize, rsrc_raw_size, rsrc_raw_off, final_image_size) = if let Some(mut rsrc_bytes) =
+        rsrc_sec_raw
+    {
+        let vsize = rsrc_bytes.len() as u32;
+        let raw_sz = align_up_usize(rsrc_bytes.len(), file_align as usize);
+        rsrc_bytes.resize(raw_sz, 0);
+        let raw_off = out.len();
+        out.extend_from_slice(&rsrc_bytes);
+        let img_end = align_up_u32(rsrc_sec_va.saturating_add(vsize.max(1)), sec_align);
+        (vsize, raw_sz, raw_off, img_end)
+    } else {
+        let img_end = align_up_u32(data_sec_va.saturating_add(data_sec_vsize.max(1)), sec_align);
+        (0, 0, 0, img_end)
+    };
 
     if let Some((ov_start, ov_end)) = runtime_overlay {
         out.extend_from_slice(&input[ov_start..ov_end]);
@@ -581,7 +619,11 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
     write_u16_le(&mut out, parsed.coff_offset + 2, out_sec_count);
     write_u32_le(&mut out, parsed.coff_offset + 8, 0);
     write_u32_le(&mut out, parsed.coff_offset + 12, 0);
-    write_u32_le(&mut out, parsed.optional_offset + 4, stub_sec_raw_size as u32);
+    write_u32_le(
+        &mut out,
+        parsed.optional_offset + 4,
+        stub_sec_raw_size as u32,
+    );
     write_u32_le(
         &mut out,
         parsed.optional_offset + 8,
@@ -623,12 +665,37 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
         set_dir(&mut out, d, 0, 0);
     }
 
-    set_dir(&mut out, DIR_EXPORT, parsed.data_dirs[DIR_EXPORT].rva, parsed.data_dirs[DIR_EXPORT].size);
-    set_dir(&mut out, DIR_IMPORT, stub_sec_va + imp_dir_off as u32, imp_dir_size as u32);
+    set_dir(
+        &mut out,
+        DIR_EXPORT,
+        parsed.data_dirs[DIR_EXPORT].rva,
+        parsed.data_dirs[DIR_EXPORT].size,
+    );
+    set_dir(
+        &mut out,
+        DIR_IMPORT,
+        stub_sec_va + imp_dir_off as u32,
+        imp_dir_size as u32,
+    );
     set_dir(&mut out, DIR_IAT, stub_iat_rva, stub_iat_size as u32);
-    set_dir(&mut out, DIR_BASERELOC, outer_reloc_rva, outer_reloc_size as u32);
-    set_dir(&mut out, DIR_EXCEPTION, parsed.data_dirs[DIR_EXCEPTION].rva, parsed.data_dirs[DIR_EXCEPTION].size);
-    set_dir(&mut out, DIR_DELAY_IMPORT, parsed.data_dirs[DIR_DELAY_IMPORT].rva, parsed.data_dirs[DIR_DELAY_IMPORT].size);
+    set_dir(
+        &mut out,
+        DIR_BASERELOC,
+        outer_reloc_rva,
+        outer_reloc_size as u32,
+    );
+    set_dir(
+        &mut out,
+        DIR_EXCEPTION,
+        parsed.data_dirs[DIR_EXCEPTION].rva,
+        parsed.data_dirs[DIR_EXCEPTION].size,
+    );
+    set_dir(
+        &mut out,
+        DIR_DELAY_IMPORT,
+        parsed.data_dirs[DIR_DELAY_IMPORT].rva,
+        parsed.data_dirs[DIR_DELAY_IMPORT].size,
+    );
     if has_rsrc {
         set_dir(&mut out, DIR_RESOURCE, rsrc_sec_va, rsrc_vsize);
     }
@@ -724,7 +791,11 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
 
     let (pe_lens_score, pe_lens_verdict, checksum_valid) =
         match analyze_bytes("packed.exe", &out, &AnalyzeOptions::default()) {
-            Ok(rep) => (Some(rep.triage.score), Some(rep.triage.verdict), rep.pe.checksum_valid),
+            Ok(rep) => (
+                Some(rep.triage.score),
+                Some(rep.triage.verdict),
+                rep.pe.checksum_valid,
+            ),
             Err(_) => (None, None, false),
         };
 
@@ -1028,7 +1099,10 @@ pub struct StubDisasmLine {
     pub text: String,
 }
 
-pub fn disassemble_packed_stub(packed: &[u8], max_insns: usize) -> Result<Vec<StubDisasmLine>, String> {
+pub fn disassemble_packed_stub(
+    packed: &[u8],
+    max_insns: usize,
+) -> Result<Vec<StubDisasmLine>, String> {
     let (pe, meta) = parse_pack_meta(packed)?;
     let off = pe
         .rva_to_offset(meta.stub_entry_rva, packed.len())
@@ -1037,26 +1111,20 @@ pub fn disassemble_packed_stub(packed: &[u8], max_insns: usize) -> Result<Vec<St
         .saturating_add(meta.stub_code_size as usize)
         .min(packed.len());
     let base_va = pe.image_base.wrapping_add(u64::from(meta.stub_entry_rva));
-    let lines = pe_lens::disasm::disassemble_entry(
-        &packed[off..end],
-        0,
-        base_va,
-        true,
-        max_insns,
-    )
-    .into_iter()
-    .map(|i| {
-        let rva = i.va.saturating_sub(pe.image_base);
-        StubDisasmLine {
-            rva: format!("0x{rva:08x}"),
-            bytes: i.bytes_hex,
-            text: if i.operands.is_empty() {
-                i.mnemonic
-            } else {
-                format!("{} {}", i.mnemonic, i.operands)
-            },
-        }
-    })
-    .collect();
+    let lines = pe_lens::disasm::disassemble_entry(&packed[off..end], 0, base_va, true, max_insns)
+        .into_iter()
+        .map(|i| {
+            let rva = i.va.saturating_sub(pe.image_base);
+            StubDisasmLine {
+                rva: format!("0x{rva:08x}"),
+                bytes: i.bytes_hex,
+                text: if i.operands.is_empty() {
+                    i.mnemonic
+                } else {
+                    format!("{} {}", i.mnemonic, i.operands)
+                },
+            }
+        })
+        .collect();
     Ok(lines)
 }

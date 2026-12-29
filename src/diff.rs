@@ -109,8 +109,12 @@ pub fn diff_pe_bytes(orig: &[u8], packed: &[u8]) -> Result<PeDiffReport, String>
         };
 
     let ratio_pct = ((packed.len() as f64 / orig.len().max(1) as f64) * 1000.0).round() / 10.0;
-    let orig_overlay_bytes = orig.len().saturating_sub(pe_orig.max_section_raw_end(orig.len()));
-    let packed_overlay_bytes = packed.len().saturating_sub(pe_pack.max_section_raw_end(packed.len()));
+    let orig_overlay_bytes = orig
+        .len()
+        .saturating_sub(pe_orig.max_section_raw_end(orig.len()));
+    let packed_overlay_bytes = packed
+        .len()
+        .saturating_sub(pe_pack.max_section_raw_end(packed.len()));
 
     Ok(PeDiffReport {
         original_size: orig.len(),

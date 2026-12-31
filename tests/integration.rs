@@ -14,9 +14,10 @@ use kiwi_pack::compress::{
 };
 use kiwi_pack::diff::diff_pe_bytes;
 use kiwi_pack::html_report::render_pack_report_html;
+#[cfg(windows)]
+use kiwi_pack::packer::verify_payload_integrity;
 use kiwi_pack::packer::{
     disassemble_packed_stub, inspect_packed, pack_pe, unpack_pe, verify_packed,
-    verify_payload_integrity,
 };
 use kiwi_pack::pe::{
     write_u16_le, write_u32_le, write_u64_le, ParsedPe64, DIR_BASERELOC, DIR_RESOURCE,

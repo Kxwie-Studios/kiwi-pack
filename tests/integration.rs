@@ -1,16 +1,22 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
+use kiwi_pack::batch::batch_pack_dir;
+use kiwi_pack::bcj::{
+    bcj_x64_decode, bcj_x64_encode, bcj_x64_jcc_decode, bcj_x64_jcc_encode, delta4_decode,
+    delta4_encode, delta8_decode, delta8_encode,
+};
 use kiwi_pack::bench::bench_pe;
 use kiwi_pack::compress::{
-    apply_arx_stream_mask, apply_stream_mask, bcj_x64_decode, bcj_x64_encode, bcj_x64_jcc_decode,
-    bcj_x64_jcc_encode, fnv1a_64_update, lz4_compress_block, lz4_compress_block_with_level,
-    lz4_decompress_block, section_stream_key, FNV64_OFFSET,
+    apply_arx_cbc_decrypt, apply_arx_cbc_encrypt, apply_arx_stream_mask, apply_stream_mask,
+    fnv1a_64_update, lz4_compress_block, lz4_compress_block_with_level, lz4_decompress_block,
+    section_stream_key, ArxCbcParams, FNV64_OFFSET,
 };
 use kiwi_pack::diff::diff_pe_bytes;
 use kiwi_pack::html_report::render_pack_report_html;
 use kiwi_pack::packer::{
     disassemble_packed_stub, inspect_packed, pack_pe, unpack_pe, verify_packed,
+    verify_payload_integrity,
 };
 use kiwi_pack::pe::{
     write_u16_le, write_u32_le, write_u64_le, ParsedPe64, DIR_BASERELOC, DIR_RESOURCE,
@@ -18,7 +24,10 @@ use kiwi_pack::pe::{
     IMAGE_FILE_DLL, IMAGE_FILE_RELOCS_STRIPPED,
 };
 use kiwi_pack::server::start_background_server;
-use kiwi_pack::stub::build_x64_unpacker_stub;
+use kiwi_pack::stub::{
+    build_x64_unpacker_stub, build_x64_unpacker_stub_ex, StubBuildConfig, StubRegAlloc,
+    DESC_SIZE_V2,
+};
 use kiwi_pack::{CompressionLevel, PackOptions, StreamCipher};
 
 #[test]
@@ -165,7 +174,8 @@ fn local_ui_server_enforces_loopback_host_csp_and_csrf_and_bench() {
         let mut resp = String::new();
         s.read_to_string(&mut resp).unwrap();
         assert!(resp.starts_with("HTTP/1.1 200"));
-        assert!(resp.contains("hc+bcj+arx+wipe"));
+        assert!(resp.contains("max+bcj+delta+arx-cbc"));
+        assert!(resp.contains("challenge"));
     }
 
     srv.stop();
@@ -321,6 +331,7 @@ fn synthetic_pe_and_dll_pack_inspect_unpack_diff_bench_and_tamper_reject() {
         preserve_overlay: true,
         runtime_integrity: true,
         wipe_packed: true,
+        ..PackOptions::default()
     };
 
     let (mut packed, rep) = pack_pe(&orig, &opts).expect("pack should succeed");
@@ -348,7 +359,7 @@ fn synthetic_pe_and_dll_pack_inspect_unpack_diff_bench_and_tamper_reject() {
     assert!(diff.kiwi_meta.is_some());
 
     let bench = bench_pe(&orig).expect("bench should succeed");
-    assert_eq!(bench.entries.len(), 4);
+    assert_eq!(bench.entries.len(), 6);
     assert!(bench.entries.iter().all(|e| e.verified));
 
     let info = inspect_packed(&packed).expect("inspect should parse KIWIPK01");
@@ -672,10 +683,12 @@ fn main() {
             allow_expansion: false,
             level: CompressionLevel::Fast,
             bcj: false,
+            delta: false,
             keep_resources: true,
             preserve_overlay: true,
             runtime_integrity: true,
             wipe_packed: false,
+            ..PackOptions::default()
         },
     )
     .expect("fast pack");
@@ -692,6 +705,7 @@ fn main() {
             preserve_overlay: true,
             runtime_integrity: true,
             wipe_packed: false,
+            ..PackOptions::default()
         },
     )
     .expect("hc pack");
@@ -736,6 +750,7 @@ fn main() {
             preserve_overlay: true,
             runtime_integrity: true,
             wipe_packed: true,
+            ..PackOptions::default()
         },
     )
     .expect("arx encrypted hc pack");
@@ -771,6 +786,7 @@ fn main() {
             preserve_overlay: true,
             runtime_integrity: true,
             wipe_packed: false,
+            ..PackOptions::default()
         },
     )
     .expect("lcg encrypted hc pack");
@@ -884,6 +900,7 @@ pub extern "C" fn kiwi_unwind_check() -> u32 {
             preserve_overlay: true,
             runtime_integrity: true,
             wipe_packed: true,
+            ..PackOptions::default()
         },
     )
     .expect("pack cdylib dll");
@@ -989,6 +1006,685 @@ fn main() {
     assert!(
         out.contains("dll_ok sum=64599 unw=1 mtls=10002007 wtls=10002063"),
         "unexpected dll host output: {out}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn lz4_max_optimal_parse_round_trips_and_beats_hc() {
+    let mut structured = Vec::new();
+    for i in 0..160u32 {
+        structured.extend_from_slice(b"KIWI_TABLE_ENTRY_PREFIX_");
+        structured.extend_from_slice(&i.to_le_bytes());
+        structured.extend_from_slice(b"_COMMON_BLOCK_HEADER_");
+        if i % 3 == 0 {
+            structured.extend_from_slice(b"KIWI_TABLE_ENTRY_PREFIX_VARIANT_A_");
+        } else {
+            structured.extend_from_slice(b"KIWI_TABLE_ENTRY_PREFIX_VARIANT_B_");
+        }
+        structured.extend((0..16u8).map(|x| x.wrapping_mul((i as u8).wrapping_add(5))));
+    }
+
+    let fast = lz4_compress_block_with_level(&structured, CompressionLevel::Fast);
+    let hc = lz4_compress_block_with_level(&structured, CompressionLevel::Hc);
+    let max = lz4_compress_block_with_level(&structured, CompressionLevel::Max);
+    assert_eq!(
+        lz4_decompress_block(&max, structured.len()).expect("lz4 max decode"),
+        structured
+    );
+    assert!(
+        max.len() <= hc.len() && hc.len() <= fast.len(),
+        "Max ({}) <= HC ({}) <= Fast ({})",
+        max.len(),
+        hc.len(),
+        fast.len()
+    );
+
+    for tiny in [
+        vec![],
+        b"a".to_vec(),
+        b"short123456".to_vec(),
+        vec![0x7Au8; 8192],
+    ] {
+        let comp = lz4_compress_block_with_level(&tiny, CompressionLevel::Max);
+        let decomp = lz4_decompress_block(&comp, tiny.len()).expect("lz4 max edge decode");
+        assert_eq!(decomp, tiny);
+    }
+}
+
+#[test]
+fn delta4_and_delta8_filters_are_bijective_and_shrink_tables() {
+    let mut pdata_like = Vec::new();
+    let mut rva = 0x1000u32;
+    for i in 0..512u32 {
+        let len = 0x40 + (i % 4) * 0x10;
+        pdata_like.extend_from_slice(&rva.to_le_bytes());
+        pdata_like.extend_from_slice(&(rva + len).to_le_bytes());
+        pdata_like.extend_from_slice(&(0x40000 + i * 16).to_le_bytes());
+        rva += len;
+    }
+    let plain4 = lz4_compress_block_with_level(&pdata_like, CompressionLevel::Hc).len();
+    let mut d4 = pdata_like.clone();
+    delta4_encode(&mut d4);
+    let comp4 = lz4_compress_block_with_level(&d4, CompressionLevel::Hc).len();
+    delta4_decode(&mut d4);
+    assert_eq!(d4, pdata_like);
+    assert!(comp4 < plain4, "Delta4 ({comp4}) < plain ({plain4})");
+
+    let mut ptr_table = Vec::new();
+    let mut va = 0x0000_0001_4008_0000u64;
+    for i in 0..512u64 {
+        ptr_table.extend_from_slice(&va.to_le_bytes());
+        va = va.wrapping_add(0x20 + (i & 3) * 8);
+    }
+    let plain8 = lz4_compress_block_with_level(&ptr_table, CompressionLevel::Hc).len();
+    let mut d8 = ptr_table.clone();
+    delta8_encode(&mut d8);
+    let comp8 = lz4_compress_block_with_level(&d8, CompressionLevel::Hc).len();
+    delta8_decode(&mut d8);
+    assert_eq!(d8, ptr_table);
+    assert!(comp8 < plain8, "Delta8 ({comp8}) < plain ({plain8})");
+
+    for len in [0usize, 1, 3, 4, 7, 8, 9, 15, 16, 17, 63] {
+        let orig: Vec<u8> = (0..len)
+            .map(|i| (i.wrapping_mul(73) ^ 0x5A) as u8)
+            .collect();
+        let mut b4 = orig.clone();
+        delta4_encode(&mut b4);
+        delta4_decode(&mut b4);
+        assert_eq!(b4, orig);
+        let mut b8 = orig.clone();
+        delta8_encode(&mut b8);
+        delta8_decode(&mut b8);
+        assert_eq!(b8, orig);
+    }
+}
+
+#[test]
+fn arx_cbc_params_unique_and_ciphertext_feedback_avalanches() {
+    let p1 = ArxCbcParams::from_seed(2026);
+    let p2 = ArxCbcParams::from_seed(2027);
+    assert_ne!(p1, p2);
+    assert_eq!(p1.weyl & 1, 1);
+    assert_eq!(p1.mul1 & 1, 1);
+    assert_eq!(p1.mul2 & 1, 1);
+    assert_eq!(p1.fb_mul & 1, 1);
+
+    let orig: Vec<u8> = (0..512usize)
+        .map(|i| (i.wrapping_mul(29) & 0xFF) as u8)
+        .collect();
+    let mut enc = orig.clone();
+    apply_arx_cbc_encrypt(&mut enc, 0x1234_5678, p1);
+    assert_ne!(enc, orig);
+
+    let mut dec = enc.clone();
+    apply_arx_cbc_decrypt(&mut dec, 0x1234_5678, p1);
+    assert_eq!(dec, orig);
+
+    let mut tampered = enc.clone();
+    tampered[10] ^= 0x01;
+    apply_arx_cbc_decrypt(&mut tampered, 0x1234_5678, p1);
+    assert_eq!(&tampered[..10], &orig[..10]);
+    let diff_tail = tampered[11..]
+        .iter()
+        .zip(orig[11..].iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(
+        diff_tail > 400,
+        "1-bit CBC tamper must avalanche across remaining bytes (got {diff_tail}/501)"
+    );
+}
+
+#[test]
+fn stub_reg_alloc_and_seed_permutation_produce_distinct_valid_stubs() {
+    let a1 = StubRegAlloc::from_seed(2026);
+    let a2 = StubRegAlloc::from_seed(2027);
+    assert_ne!(a1, a2);
+
+    let stolen = [0x48u8, 0x83, 0xEC, 0x28];
+    let (code1, off1) = build_x64_unpacker_stub_ex(&StubBuildConfig {
+        stub_section_rva: 0x8000,
+        stub_entry_rva: 0x8200,
+        orig_oep_rva: 0x1000,
+        desc_size: DESC_SIZE_V2,
+        verify_header: true,
+        arx_cbc_params: Some(ArxCbcParams::from_seed(2026)),
+        alloc: a1,
+        stolen_oep_bytes: &stolen,
+    })
+    .expect("stub 2026 build");
+    let (code2, off2) = build_x64_unpacker_stub_ex(&StubBuildConfig {
+        stub_section_rva: 0x8000,
+        stub_entry_rva: 0x8200,
+        orig_oep_rva: 0x1000,
+        desc_size: DESC_SIZE_V2,
+        verify_header: true,
+        arx_cbc_params: Some(ArxCbcParams::from_seed(2027)),
+        alloc: a2,
+        stolen_oep_bytes: &stolen,
+    })
+    .expect("stub 2027 build");
+
+    assert_ne!(code1, code2);
+    let o1 = off1.expect("stolen offset present") as usize;
+    let o2 = off2.expect("stolen offset present") as usize;
+    assert_eq!(&code1[o1..o1 + 4], &stolen);
+    assert_eq!(&code2[o2..o2 + 4], &stolen);
+
+    let insns = pe_lens::disasm::disassemble_entry(&code1, 0x8200, 0x1_4000_0000, true, 1024);
+    assert!(insns.iter().any(|i| i.mnemonic == "ror"));
+    assert!(insns.iter().any(|i| i.mnemonic == "jmp"));
+}
+
+#[test]
+fn batch_directory_pack_and_cli_batch_command() {
+    use std::fs;
+    use std::process::Command;
+
+    let tmp = std::env::temp_dir().join(format!("kiwi_pack_batch_{}", std::process::id()));
+    let in_dir = tmp.join("in");
+    let out_dir = tmp.join("out");
+    let out_dir_cli = tmp.join("out_cli");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&in_dir).expect("create in dir");
+
+    let exe = build_synthetic_pe64();
+    let mut dll = build_synthetic_pe64();
+    write_u16_le(&mut dll, 0x84 + 18, 0x0022 | IMAGE_FILE_DLL);
+    write_u32_le(&mut dll, 0x98 + 16, 0);
+    fs::write(in_dir.join("alpha.exe"), &exe).expect("write exe");
+    fs::write(in_dir.join("beta.dll"), &dll).expect("write dll");
+
+    let rep = batch_pack_dir(&in_dir, &out_dir, "max+bcj+delta+arx-cbc", Some(99), false)
+        .expect("batch pack");
+    assert_eq!(rep.total_files, 2);
+    assert_eq!(rep.packed_files, 2);
+    assert_eq!(rep.failed_files, 0);
+    assert!(rep.items.iter().all(|i| i.verified && i.status == "ok"));
+
+    let restored_exe = unpack_pe(&fs::read(out_dir.join("alpha.exe")).unwrap())
+        .expect("unpack batch exe")
+        .0;
+    assert_eq!(restored_exe, exe);
+
+    let bin = env!("CARGO_BIN_EXE_kiwi-pack");
+    let cli = Command::new(bin)
+        .args(["batch"])
+        .arg(&in_dir)
+        .args(["--out-dir"])
+        .arg(&out_dir_cli)
+        .args(["--preset", "challenge", "--json"])
+        .output()
+        .expect("run batch cli");
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&cli.stdout);
+    assert!(stdout.contains("\"packed_files\": 2"));
+    assert!(unpack_pe(&fs::read(out_dir_cli.join("alpha.exe")).unwrap()).is_err());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[cfg(windows)]
+#[test]
+fn live_windows_v2_max_delta_arx_cbc_chain_tls_callback_and_challenge_mode() {
+    use std::fs;
+    use std::process::Command;
+
+    let tmp = std::env::temp_dir().join(format!("kiwi_pack_v2_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("create temp dir");
+
+    let src_path = tmp.join("v2_target.rs");
+    let orig_exe = tmp.join("v2_target.exe");
+    let packed_v2 = tmp.join("v2_lossless.exe");
+    let packed_chal_1 = tmp.join("v2_challenge_2026.exe");
+    let packed_chal_2 = tmp.join("v2_challenge_2027.exe");
+    let packed_tamper_sec = tmp.join("v2_tamper_sec.exe");
+    let packed_tamper_hdr = tmp.join("v2_tamper_hdr.exe");
+
+    let sample_code = r#"
+use std::cell::Cell;
+use std::panic;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+
+static TLS_CB_RAN: AtomicBool = AtomicBool::new(false);
+static DROPS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static TLS_SLOT: Cell<u64> = const { Cell::new(0x2026_0001) };
+}
+
+#[link_section = ".CRT$XLB"]
+#[used]
+static TLS_CALLBACK: unsafe extern "system" fn(
+    *mut core::ffi::c_void,
+    u32,
+    *mut core::ffi::c_void,
+) = on_tls_callback;
+
+unsafe extern "system" fn on_tls_callback(
+    _hmodule: *mut core::ffi::c_void,
+    reason: u32,
+    _reserved: *mut core::ffi::c_void,
+) {
+    if reason == 1 {
+        TLS_CB_RAN.store(true, Ordering::SeqCst);
+    }
+}
+
+static MONO_U32_TABLE: [u32; 1024] = {
+    let mut arr = [0u32; 1024];
+    let mut i = 0;
+    while i < 1024 {
+        arr[i] = 0x10000 + (i as u32) * 0x40;
+        i += 1;
+    }
+    arr
+};
+
+struct Guard;
+impl Drop for Guard {
+    fn drop(&mut self) {
+        DROPS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn unwind_test(depth: u32) -> u32 {
+    let _g = Guard;
+    if depth == 0 {
+        panic!("v2_unwind");
+    }
+    unwind_test(depth - 1)
+}
+
+fn main() {
+    let cb = TLS_CB_RAN.load(Ordering::SeqCst);
+    let table_sum: u64 = MONO_U32_TABLE.iter().map(|&v| u64::from(v)).sum();
+    let unw = panic::catch_unwind(|| unwind_test(2)).is_err();
+    let drops = DROPS.load(Ordering::SeqCst);
+
+    let mut acc = 0u64;
+    let mut handles = Vec::new();
+    for i in 0u64..4 {
+        handles.push(thread::spawn(move || {
+            TLS_SLOT.with(|c| {
+                let v = c.get().wrapping_add(i * 17);
+                c.set(v);
+                v
+            })
+        }));
+    }
+    for h in handles {
+        acc ^= h.join().unwrap();
+    }
+
+    let exe = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+    let ov = exe.ends_with(b"KIWI_V2_OVERLAY_TAG");
+    println!("v2_ok tls_cb={cb} sum={table_sum} unw={unw}:{drops} thr={acc:016x} ov={ov}");
+}
+"#;
+    fs::write(&src_path, sample_code).expect("write v2 sample");
+
+    let compile = Command::new("rustc")
+        .args(["-O", "-o"])
+        .arg(&orig_exe)
+        .arg(&src_path)
+        .output()
+        .expect("compile v2 sample");
+    assert!(
+        compile.status.success(),
+        "rustc v2 sample failed: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let mut orig_bytes = fs::read(&orig_exe).expect("read v2 exe");
+    orig_bytes.extend_from_slice(b"KIWI_V2_OVERLAY_TAG");
+    fs::write(&orig_exe, &orig_bytes).expect("write overlay");
+
+    let base_run = Command::new(&orig_exe).output().expect("run orig v2 exe");
+    assert!(base_run.status.success());
+    let expected = String::from_utf8_lossy(&base_run.stdout).into_owned();
+    assert!(expected.contains("tls_cb=true"), "base stdout: {expected}");
+    assert!(expected.contains("unw=true:3"), "base stdout: {expected}");
+    assert!(expected.contains("ov=true"), "base stdout: {expected}");
+
+    let (v2_bytes, v2_rep) = pack_pe(
+        &orig_bytes,
+        &PackOptions {
+            encrypt: true,
+            cipher: StreamCipher::ArxCbc,
+            seed: Some(0x2026_AA55),
+            allow_expansion: false,
+            level: CompressionLevel::Max,
+            bcj: true,
+            delta: true,
+            keep_resources: true,
+            preserve_overlay: true,
+            runtime_integrity: true,
+            wipe_packed: true,
+            chain_keys: true,
+            strip_meta: false,
+            stolen_oep: false,
+            verify_sections: true,
+        },
+    )
+    .expect("pack v2 lossless");
+    assert_eq!(v2_rep.magic, "KIWIPK02");
+    assert_eq!(v2_rep.cipher, Some(StreamCipher::ArxCbc));
+    assert!(v2_rep.chain_keys);
+    assert!(v2_rep.verify_sections);
+    assert!(
+        v2_rep.delta_enabled,
+        "Delta4/8 should activate on .pdata/.rdata"
+    );
+    assert!(v2_rep.tls_callbacks_count >= 1);
+    assert!(v2_rep.checksum_valid);
+    fs::write(&packed_v2, &v2_bytes).expect("write packed v2");
+
+    let v2_run = Command::new(&packed_v2).output().expect("run packed v2");
+    assert!(
+        v2_run.status.success(),
+        "v2 packed failed {:?}: {}",
+        v2_run.status.code(),
+        String::from_utf8_lossy(&v2_run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&v2_run.stdout), expected);
+
+    let (restored, unp) = unpack_pe(&v2_bytes).expect("lossless v2 unpack");
+    assert!(unp.integrity_verified);
+    assert_eq!(restored, orig_bytes);
+
+    let (chal1_bytes, chal1_rep) = pack_pe(&orig_bytes, &PackOptions::challenge_mode(Some(2026)))
+        .expect("pack challenge 2026");
+    let (chal2_bytes, chal2_rep) = pack_pe(&orig_bytes, &PackOptions::challenge_mode(Some(2027)))
+        .expect("pack challenge 2027");
+    assert_eq!(chal1_rep.magic, "KIWIPK02");
+    assert!(chal1_rep.strip_meta);
+    assert!(chal1_rep.chain_keys);
+    assert!(chal1_rep.verify_sections);
+    assert!(chal1_rep.wipe_packed);
+    assert_eq!(chal1_rep.cipher, Some(StreamCipher::ArxCbc));
+    assert!(
+        chal1_rep.stolen_oep_len > 0,
+        "real x64 EXE must steal OEP prologue"
+    );
+    assert!(!chal1_rep.stolen_oep_disasm.is_empty());
+    assert!(chal1_rep.checksum_valid);
+    assert_ne!(
+        chal1_rep.stub_code_size, 0,
+        "challenge stub must be populated"
+    );
+    assert_ne!(
+        chal1_bytes, chal2_bytes,
+        "different seeds must permute output"
+    );
+
+    let lens = pe_lens::analyze_bytes(
+        "challenge.exe",
+        &chal1_bytes,
+        &pe_lens::AnalyzeOptions::default(),
+    )
+    .expect("pe-lens analyze challenge");
+    assert!(lens.pe.checksum_valid);
+    assert!(lens.triage.signatures.iter().any(|s| s.name == "Kiwi Pack"));
+    assert!(lens.pe.sections.iter().any(|s| s.name == ".kiwip1"));
+    assert!(lens.pe.sections.iter().any(|s| s.name == ".kiwipd"));
+
+    let unpack_err =
+        unpack_pe(&chal1_bytes).expect_err("stripped binary must refuse static unpack");
+    assert!(unpack_err.contains("stripped"));
+    let pv = verify_payload_integrity(&chal1_bytes).expect("payload verify challenge");
+    assert!(pv.integrity_verified);
+    assert!(!pv.static_meta_present);
+    assert!(pv.header_fnv64_verified);
+    assert!(pv.per_section_fnv64_verified);
+
+    fs::write(&packed_chal_1, &chal1_bytes).expect("write chal 1");
+    fs::write(&packed_chal_2, &chal2_bytes).expect("write chal 2");
+    for p in [&packed_chal_1, &packed_chal_2] {
+        let run = Command::new(p).output().expect("run challenge exe");
+        assert!(
+            run.status.success(),
+            "challenge {} failed {:?}: {}",
+            p.display(),
+            run.status.code(),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&run.stdout), expected);
+    }
+
+    let info_c = inspect_packed(&chal1_bytes).expect("inspect challenge");
+    assert!(!info_c.static_meta_present);
+    assert_eq!(info_c.stolen_oep_len, chal1_rep.stolen_oep_len);
+    assert_eq!(chal2_rep.stub_seed, 2027);
+    assert_ne!(info_c.flags & kiwi_pack::FLAG_HASH_OEP, 0);
+    assert_ne!(info_c.flags & kiwi_pack::FLAG_POST_XFORM, 0);
+
+    let pe_chal = ParsedPe64::parse(&chal1_bytes).expect("parse chal1 for hardening check");
+    let stub_sec_c = pe_chal
+        .sections
+        .iter()
+        .find(|s| s.name == ".kiwip1")
+        .unwrap();
+    let raw_hdr_oep = u32::from_le_bytes(
+        chal1_bytes[stub_sec_c.raw_offset as usize + 16..stub_sec_c.raw_offset as usize + 20]
+            .try_into()
+            .unwrap(),
+    );
+    assert_ne!(
+        raw_hdr_oep, info_c.orig_oep_rva,
+        "challenge mode must mask HDR_ORIG_OEP with live FNV64"
+    );
+    let stub_off_c = pe_chal
+        .rva_to_offset(info_c.stub_entry_rva, chal1_bytes.len())
+        .unwrap();
+    let stub_slice_c = &chal1_bytes[stub_off_c..stub_off_c + info_c.stub_code_size as usize];
+    let cp_c = ArxCbcParams::from_seed(chal1_rep.stream_key);
+    for secret_param in [cp_c.weyl, cp_c.mul1, cp_c.mul2, cp_c.fb_mul] {
+        assert!(
+            !stub_slice_c
+                .windows(8)
+                .any(|w| w == secret_param.to_le_bytes()),
+            "arx-cbc param 0x{secret_param:016x} must not appear as plaintext imm64 in stub"
+        );
+    }
+
+    let mut tamper_sec = chal1_bytes.clone();
+    let pe_c = ParsedPe64::parse(&tamper_sec).expect("parse chal1");
+    let first_comp = info_c
+        .sections
+        .iter()
+        .find(|s| s.comp_size > 8)
+        .expect("non-empty section");
+    let sec_off = pe_c
+        .rva_to_offset(first_comp.comp_rva, tamper_sec.len())
+        .expect("comp offset");
+    tamper_sec[sec_off + 4] ^= 0x01;
+    assert!(verify_payload_integrity(&tamper_sec).is_err());
+    fs::write(&packed_tamper_sec, &tamper_sec).expect("write tamper sec");
+    let run_tsec = Command::new(&packed_tamper_sec)
+        .output()
+        .expect("run tampered section");
+    assert!(
+        !run_tsec.status.success(),
+        "tampered chained section must abort cleanly"
+    );
+
+    let mut tamper_hdr = chal1_bytes.clone();
+    let stub_sec = pe_c.sections.iter().find(|s| s.name == ".kiwip1").unwrap();
+    tamper_hdr[stub_sec.raw_offset as usize + 16] ^= 0x01;
+    assert!(verify_payload_integrity(&tamper_hdr).is_err());
+    fs::write(&packed_tamper_hdr, &tamper_hdr).expect("write tamper hdr");
+    let run_thdr = Command::new(&packed_tamper_hdr)
+        .output()
+        .expect("run tampered header");
+    assert!(!run_thdr.status.success());
+    assert_eq!(run_thdr.status.code(), Some(-1073741790));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[cfg(windows)]
+#[test]
+fn live_windows_v2_dll_max_arx_cbc_chain_and_stolen_oep() {
+    use std::fs;
+    use std::process::Command;
+
+    let tmp = std::env::temp_dir().join(format!("kiwi_pack_v2_dll_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("create temp dir");
+
+    let dll_src = tmp.join("v2_lib.rs");
+    let orig_dll = tmp.join("v2_lib.dll");
+    let packed_dll = tmp.join("v2_lib.packed.dll");
+    let host_src = tmp.join("v2_host.rs");
+    let host_exe = tmp.join("v2_host.exe");
+
+    let dll_code = r#"
+use std::cell::Cell;
+
+thread_local! {
+    static V2_TLS: Cell<u64> = const { Cell::new(0x55AA_0000) };
+}
+
+static TABLE: [u64; 256] = {
+    let mut t = [0u64; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = 0x1_4000_0000 + (i as u64) * 0x20;
+        i += 1;
+    }
+    t
+};
+
+#[no_mangle]
+pub extern "C" fn v2_eval(idx: usize) -> u64 {
+    let base = TABLE[idx & 255];
+    V2_TLS.with(|c| {
+        let next = c.get().wrapping_add(base & 0xFFFF);
+        c.set(next);
+        next
+    })
+}
+"#;
+    fs::write(&dll_src, dll_code).expect("write v2 dll");
+
+    let comp = Command::new("rustc")
+        .args(["--crate-type", "cdylib", "-O", "-o"])
+        .arg(&orig_dll)
+        .arg(&dll_src)
+        .output()
+        .expect("compile v2 dll");
+    assert!(
+        comp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&comp.stderr)
+    );
+
+    let orig_bytes = fs::read(&orig_dll).expect("read v2 dll");
+    let (packed_bytes, rep) = pack_pe(
+        &orig_bytes,
+        &PackOptions {
+            encrypt: true,
+            cipher: StreamCipher::ArxCbc,
+            seed: Some(7777),
+            allow_expansion: false,
+            level: CompressionLevel::Max,
+            bcj: true,
+            delta: true,
+            keep_resources: true,
+            preserve_overlay: true,
+            runtime_integrity: true,
+            wipe_packed: true,
+            chain_keys: true,
+            strip_meta: false,
+            stolen_oep: true,
+            verify_sections: true,
+        },
+    )
+    .expect("pack v2 dll");
+    assert_eq!(rep.magic, "KIWIPK02");
+    assert!(rep.is_dll);
+    assert!(rep.chain_keys);
+    assert!(rep.verify_sections);
+    assert!(rep.stolen_oep_len > 0);
+    let (restored, unp) = unpack_pe(&packed_bytes).expect("lossless v2 dll unpack");
+    assert!(unp.integrity_verified);
+    assert_eq!(restored, orig_bytes);
+
+    fs::write(&packed_dll, &packed_bytes).expect("write packed v2 dll");
+
+    let host_code = r#"
+use std::ffi::CString;
+use std::thread;
+
+type HModule = *mut core::ffi::c_void;
+type FarProc = *const core::ffi::c_void;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryA(name: *const i8) -> HModule;
+    fn GetProcAddress(module: HModule, name: *const i8) -> FarProc;
+    fn FreeLibrary(module: HModule) -> i32;
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let path = CString::new(args[1].as_str()).unwrap();
+    unsafe {
+        let h = LoadLibraryA(path.as_ptr());
+        assert!(!h.is_null(), "v2 packed dll LoadLibraryA failed");
+        let p = GetProcAddress(h, b"v2_eval\0".as_ptr() as *const i8);
+        assert!(!p.is_null());
+        let f: extern "C" fn(usize) -> u64 = core::mem::transmute(p);
+        let a = f(3);
+        let addr = p as usize;
+        let b = thread::spawn(move || {
+            let g: extern "C" fn(usize) -> u64 = core::mem::transmute(addr);
+            g(5)
+        })
+        .join()
+        .unwrap();
+        assert_ne!(FreeLibrary(h), 0);
+        println!("v2_dll_ok a={a:x} b={b:x}");
+    }
+}
+"#;
+    fs::write(&host_src, host_code).expect("write v2 host");
+    let ch = Command::new("rustc")
+        .args(["-O", "-o"])
+        .arg(&host_exe)
+        .arg(&host_src)
+        .output()
+        .expect("compile v2 host");
+    assert!(
+        ch.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ch.stderr)
+    );
+
+    let run = Command::new(&host_exe)
+        .arg(&packed_dll)
+        .output()
+        .expect("run v2 dll host");
+    assert!(
+        run.status.success(),
+        "v2 dll host failed {:?}: stdout={} stderr={}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        out.contains("v2_dll_ok a=55aa0060 b=55aa00a0"),
+        "got: {out}"
     );
 
     let _ = fs::remove_dir_all(&tmp);

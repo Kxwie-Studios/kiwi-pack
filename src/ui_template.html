@@ -88,12 +88,14 @@ html, body {
 .tb-btn:hover:not(:disabled) { background: var(--hover); color: var(--ink); border-color: var(--line); }
 .tb-btn.primary { color: #dce9ff; background: #1c2c47; border-color: #2d4b7c; }
 .tb-btn.primary:hover:not(:disabled) { background: #23385b; border-color: var(--accent); }
+.tb-btn.warn { color: #f0c99e; background: #2b2116; border-color: #543d24; }
+.tb-btn.warn:hover:not(:disabled) { background: #36291b; border-color: var(--warn); }
 .tb-btn.danger:hover:not(:disabled) { color: var(--danger); border-color: rgba(224,108,117,0.35); }
 .tb-btn:disabled { opacity: 0.35; cursor: default; }
 
 .body {
   display: grid;
-  grid-template-columns: 274px 1fr;
+  grid-template-columns: 290px 1fr;
   min-height: 0;
 }
 
@@ -104,7 +106,7 @@ html, body {
   flex-direction: column;
   overflow-y: auto;
   padding: 10px;
-  gap: 10px;
+  gap: 8px;
 }
 .sec-title {
   font-size: 10px;
@@ -113,11 +115,12 @@ html, body {
   color: var(--ink3);
   border-bottom: 1px solid var(--line);
   padding-bottom: 4px;
+  margin-top: 2px;
 }
 .drop-zone {
   border: 1px dashed var(--line2);
   background: var(--bg);
-  padding: 10px;
+  padding: 9px;
   text-align: center;
   cursor: pointer;
   font-family: var(--mono);
@@ -126,6 +129,7 @@ html, body {
 }
 .drop-zone:hover, .drop-zone.drag { border-color: var(--accent); color: var(--ink); background: #141923; }
 .path-row { display: flex; gap: 4px; }
+.preset-row { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
 .inp, select.inp {
   width: 100%;
   background: var(--bg);
@@ -147,7 +151,7 @@ html, body {
   cursor: pointer;
   user-select: none;
   color: var(--ink2);
-  font-size: 11.5px;
+  font-size: 11px;
 }
 .chk input { margin: 0; accent-color: var(--accent); }
 .out-sec-list {
@@ -167,10 +171,23 @@ html, body {
 
 .workspace {
   display: grid;
-  grid-template-rows: 28px 104px 1fr 250px;
+  grid-template-rows: 28px 104px auto 1fr 250px;
   min-width: 0;
   min-height: 0;
 }
+.stolen-banner {
+  background: #141924;
+  border-bottom: 1px solid var(--line);
+  padding: 5px 12px;
+  font-family: var(--mono);
+  font-size: 11px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.stolen-banner b { color: var(--warn); font-weight: 600; }
 .dock {
   border-top: 1px solid var(--line2);
   background: var(--panel);
@@ -281,6 +298,20 @@ html, body {
 .pane-scroll { flex: 1; overflow: auto; min-height: 0; }
 .hidden { display: none !important; }
 
+.badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 2px;
+  font-family: var(--mono);
+  font-size: 10px;
+  border: 1px solid var(--line);
+  line-height: 1.35;
+}
+.b-bcj { color: #79aef8; background: #172235; border-color: #2a4269; }
+.b-delta { color: #62b88f; background: #152520; border-color: #264a3e; }
+.b-stored { color: #d19a66; background: #261f17; border-color: #4d3c28; }
+.b-lz4 { color: var(--ink2); background: var(--surface); }
+
 table.grid { width: 100%; border-collapse: collapse; table-layout: fixed; }
 table.grid thead th {
   position: sticky;
@@ -329,12 +360,12 @@ table.grid tbody td {
 .dis-op { color: var(--ink); }
 
 .meta-grid {
-  padding: 12px 14px;
+  padding: 10px 14px;
   font-family: var(--mono);
   font-size: 11px;
   display: grid;
-  grid-template-columns: 160px 1fr;
-  gap: 6px 14px;
+  grid-template-columns: 162px 1fr;
+  gap: 5px 12px;
   align-content: start;
 }
 .meta-k { color: var(--ink3); }
@@ -371,7 +402,7 @@ table.grid tbody td {
     </div>
     <div class="toolbar">
       <button class="tb-btn primary" id="btnPackTop" disabled>Pack Binary</button>
-      <button class="tb-btn" id="btnBenchTop" disabled>Benchmark</button>
+      <button class="tb-btn" id="btnBenchTop" disabled>6-Preset Bench</button>
       <button class="tb-btn" id="btnUnpackTop" disabled>Verify &amp; Unpack</button>
       <span class="vsep"></span>
       <button class="tb-btn" id="btnSavePacked" disabled>Save Packed</button>
@@ -392,32 +423,49 @@ table.grid tbody td {
         <button class="tb-btn" id="btnLoadPath" style="border-color:var(--line);height:25px">Load</button>
       </div>
 
-      <div class="sec-title">Pack Configuration</div>
+      <div class="sec-title">Quick Presets</div>
+      <div class="preset-row">
+        <button class="tb-btn" id="btnPresetDefault" style="justify-content:center;border-color:var(--line)">Lossless Max</button>
+        <button class="tb-btn warn" id="btnPresetChallenge" style="justify-content:center">Challenge Mode</button>
+      </div>
+
+      <div class="sec-title">Compression &amp; Pre-Filters</div>
       <div class="field">
         <label>Compression Level</label>
         <select class="inp" id="optLevel">
+          <option value="max">LZ4-Max (Optimal Parse DP)</option>
           <option value="hc" selected>LZ4-HC (Hash-Chain / Lazy)</option>
           <option value="fast">LZ4-Fast (Step Acceleration)</option>
         </select>
       </div>
+      <label class="chk"><input type="checkbox" id="optBcj" checked /> Adaptive x86_64 BCJ (E8/E9 + Jcc)</label>
+      <label class="chk"><input type="checkbox" id="optDelta" checked /> Adaptive Delta4 / Delta8 (.rdata/.pdata)</label>
+
+      <div class="sec-title">Cipher &amp; Hardening</div>
       <div class="field">
         <label>Stream Cipher</label>
         <select class="inp" id="optCipher">
           <option value="none" selected>Disabled (LZ4 Only)</option>
+          <option value="arx-cbc">ARX-CBC (Per-Build + Feedback)</option>
           <option value="arx">SplitMix64-ARX (64-bit nonlinear)</option>
           <option value="lcg">LCG-XOR (legacy 64-bit stream)</option>
         </select>
       </div>
-      <label class="chk"><input type="checkbox" id="optBcj" checked /> Adaptive x86_64 BCJ (E8/E9 + 0F 8x Jcc)</label>
       <div class="field">
-        <label>Deterministic Seed (optional)</label>
-        <input class="inp" id="optSeed" placeholder="e.g. 202604 or 0x1337" />
+        <label>Seed / Stub Permutation (optional)</label>
+        <input class="inp" id="optSeed" placeholder="e.g. 2026 or 0x1337" />
       </div>
+      <label class="chk"><input type="checkbox" id="optChainKeys" /> Section-chained FNV-1a64 keying</label>
+      <label class="chk"><input type="checkbox" id="optVerifySections" /> Per-section + header FNV-1a64 checks</label>
       <label class="chk"><input type="checkbox" id="optRuntimeHash" checked /> Runtime FNV-1a64 stub integrity check</label>
-      <label class="chk"><input type="checkbox" id="optWipePacked" /> Wipe .kiwipd compressed blobs after unpack</label>
-      <label class="chk"><input type="checkbox" id="optRsrc" checked /> Preserve .kiwipr resources (Icon/Ver/Manifest)</label>
+      <label class="chk"><input type="checkbox" id="optWipePacked" /> Wipe .kiwipd blobs after unpack</label>
+      <label class="chk"><input type="checkbox" id="optStolenOep" /> Stolen OEP prologue relocation</label>
+      <label class="chk"><input type="checkbox" id="optStripMeta" /> Strip static unpack metadata</label>
+
+      <div class="sec-title">PE Preservation</div>
+      <label class="chk"><input type="checkbox" id="optRsrc" checked /> Preserve .kiwipr resources</label>
       <label class="chk"><input type="checkbox" id="optOverlay" checked /> Preserve runtime overlay</label>
-      <label class="chk"><input type="checkbox" id="optVerify" checked /> Auto round-trip BLAKE3 verify</label>
+      <label class="chk"><input type="checkbox" id="optVerify" checked /> Auto post-pack verify</label>
       <button class="tb-btn primary" id="btnPackSide" style="justify-content:center" disabled>Pack Image</button>
 
       <div class="sec-title">W^X Output Sections</div>
@@ -440,6 +488,8 @@ table.grid tbody td {
         <div id="mapSvgWrap"><div class="muted mono" style="padding:18px 0">No virtual layout loaded.</div></div>
       </div>
 
+      <div class="stolen-banner hidden" id="stolenBanner"></div>
+
       <section class="main-pane">
         <div class="tabbar" id="mainTabs">
           <button class="tab active" data-tab="sections">Sections <span class="tab-cnt" id="cntSec">0</span></button>
@@ -451,14 +501,14 @@ table.grid tbody td {
           <table class="grid">
             <thead>
               <tr>
-                <th style="width:104px">Section</th>
-                <th style="width:104px">RVA</th>
-                <th style="width:94px;text-align:right">VSize</th>
-                <th style="width:94px;text-align:right">Raw</th>
-                <th style="width:94px;text-align:right">Packed</th>
-                <th style="width:112px">Method</th>
-                <th style="width:72px;text-align:right">Ratio</th>
-                <th style="width:54px">W^X</th>
+                <th style="width:100px">Section</th>
+                <th style="width:100px">RVA</th>
+                <th style="width:88px;text-align:right">VSize</th>
+                <th style="width:88px;text-align:right">Raw</th>
+                <th style="width:88px;text-align:right">Packed</th>
+                <th style="width:142px">Filter / Codec</th>
+                <th style="width:68px;text-align:right">Ratio</th>
+                <th style="width:52px">W^X</th>
                 <th style="text-align:right">Entropy</th>
               </tr>
             </thead>
@@ -486,14 +536,14 @@ table.grid tbody td {
           <table class="grid">
             <thead>
               <tr>
-                <th style="width:164px">Preset</th>
-                <th style="width:110px;text-align:right">Packed Size</th>
-                <th style="width:82px;text-align:right">Ratio</th>
-                <th style="width:100px;text-align:right">Delta</th>
-                <th style="width:82px;text-align:right">Pack ms</th>
-                <th style="width:86px;text-align:right">Verify ms</th>
-                <th style="width:74px;text-align:right">Entropy</th>
-                <th>pe-lens / Flags</th>
+                <th style="width:186px">Preset</th>
+                <th style="width:104px;text-align:right">Packed Size</th>
+                <th style="width:74px;text-align:right">Ratio</th>
+                <th style="width:94px;text-align:right">Delta</th>
+                <th style="width:78px;text-align:right">Pack ms</th>
+                <th style="width:82px;text-align:right">Verify ms</th>
+                <th style="width:68px;text-align:right">Entropy</th>
+                <th>pe-lens / Codecs &amp; Flags</th>
               </tr>
             </thead>
             <tbody id="tbBench"></tbody>
@@ -504,12 +554,12 @@ table.grid tbody td {
       <section class="dock">
         <div class="dock-bar">
           <span>.kiwip1 Unpacker Stub Disassembly (<span id="cntStub">0</span> insns)</span>
-          <span>Integrity &amp; KIWIPK01 Metadata</span>
+          <span>Integrity &amp; KIWIPK01/02 Metadata</span>
         </div>
         <div class="dock-split">
           <div class="dock-col">
             <div class="dis-list" id="stubDisList">
-              <div class="empty-msg">Pack a binary or load a KIWIPK01 binary to disassemble the x86_64 unpacker stub.</div>
+              <div class="empty-msg">Pack a binary or load a KIWIPK01/02 binary to disassemble the x86_64 unpacker stub.</div>
             </div>
           </div>
           <div class="dock-col">
@@ -524,7 +574,7 @@ table.grid tbody td {
 
   <footer class="statusbar">
     <span id="sbLeft">Ready (zero-unsafe Rust PE32+ packer)</span>
-    <span id="sbRight">Strict W^X &middot; Lossless BLAKE3 static unpack</span>
+    <span id="sbRight">Strict W^X &middot; Transparent KIWIPK01/02 &middot; Pure Safe Rust</span>
   </footer>
 </div>
 
@@ -560,6 +610,19 @@ function permColor(p) {
   if (p === "RW-") return "#62b88f";
   if (p === "RWX") return "#e06c75";
   return "#7b8598";
+}
+function algoName(level) {
+  if (level === "max") return "LZ4-Max";
+  if (level === "fast") return "LZ4-Fast";
+  return "LZ4-HC";
+}
+function filterBadge(sec, algo) {
+  if (sec.stored_raw) return `<span class="badge b-stored">Stored</span>`;
+  if (sec.bcj_jcc_filtered) return `<span class="badge b-bcj">${esc(algo)}+BCJ+Jcc</span>`;
+  if (sec.bcj_filtered) return `<span class="badge b-bcj">${esc(algo)}+BCJ</span>`;
+  if (sec.delta4_filtered) return `<span class="badge b-delta">${esc(algo)}+Delta4</span>`;
+  if (sec.delta8_filtered) return `<span class="badge b-delta">${esc(algo)}+Delta8</span>`;
+  return `<span class="badge b-lz4">${esc(algo)}</span>`;
 }
 function setStatus(msg) { $("sbLeft").textContent = msg; }
 
@@ -625,6 +688,7 @@ function renderSnapshot(s) {
   const diff = s.diff;
   const bench = s.bench;
   const unp = s.unpack_report;
+  const pv = s.payload_verify;
 
   $("btnPackTop").disabled = !inp || inp.already_packed;
   $("btnPackSide").disabled = !inp || inp.already_packed;
@@ -639,22 +703,25 @@ function renderSnapshot(s) {
     return;
   }
 
+  const magicLbl = info ? info.magic : "KIWIPK";
   $("topFile").textContent = `${inp.name}  ·  ${inp.is_dll ? "PE32+ DLL" : "PE32+ EXE"}  ·  ${fmtSz(inp.size)}  ·  EP ${hex32(inp.entry_point_rva)}` +
-    (inp.already_packed ? "  ·  KIWIPK01 packed" : "");
+    (inp.already_packed ? `  ·  ${magicLbl} packed` : "");
 
   if (rep) {
     const delta = rep.packed_size - rep.original_size;
     const flags = [
+      rep.magic || "KIWIPK01",
       rep.is_dll ? "DLL" : "EXE",
-      rep.compression_level === "hc" ? "LZ4-HC" : "LZ4-Fast",
-      rep.bcj_jcc_enabled ? "BCJ+Jcc" : (rep.bcj_enabled ? "BCJ-x64" : null),
-      rep.encrypted ? (rep.cipher === "lcg" ? "LCG" : "ARX") : null,
-      rep.runtime_integrity ? "FNV1a-64" : null,
+      algoName(rep.compression_level),
+      rep.bcj_jcc_enabled ? "BCJ+Jcc" : (rep.bcj_enabled ? "BCJ" : null),
+      rep.delta4_enabled ? "Delta4" : null,
+      rep.delta8_enabled ? "Delta8" : null,
+      rep.encrypted ? (rep.cipher || "arx").toUpperCase() : null,
+      rep.chain_keys ? "Chain" : null,
+      rep.verify_sections ? "SecFNV" : (rep.runtime_integrity ? "FNV64" : null),
       rep.wipe_packed ? "Wipe" : null,
-      rep.aslr_enabled ? "ASLR" : null,
-      rep.static_tls_bridged ? "TLS" : null,
-      rep.resources_preserved ? ".kiwipr" : null,
-      rep.overlay_preserved ? "Overlay" : null,
+      rep.stolen_oep_len ? `StolenOEP(${rep.stolen_oep_len}B)` : null,
+      rep.strip_meta ? "Stripped" : null,
     ].filter(Boolean).join(" · ");
     $("ctxLeft").innerHTML = `
       <span class="kv good"><b>${fmtSz(rep.original_size)} &rarr; ${fmtSz(rep.packed_size)} (${rep.ratio_pct.toFixed(1)}%, ${delta >= 0 ? "+" : ""}${delta} B)</b></span>
@@ -670,7 +737,21 @@ function renderSnapshot(s) {
       <span class="kv">Sections: <b>${inp.sections.length}</b></span>
       <span class="kv">pe-lens: <b>${inp.pe_lens_score != null ? (inp.pe_lens_score + "/100 " + inp.pe_lens_verdict) : "n/a"}</b></span>
     `;
-    $("ctxRight").innerHTML = `<span class="muted">${inp.already_packed ? "KIWIPK01 packed binary ready to unpack" : "Ready to pack"}</span>`;
+    $("ctxRight").innerHTML = `<span class="muted">${inp.already_packed ? `${magicLbl} packed binary loaded` : "Ready to pack"}</span>`;
+  }
+
+  const stolenSrc = (rep && rep.stolen_oep_len > 0) ? rep : ((info && info.stolen_oep_len > 0) ? info : null);
+  const stolenEl = $("stolenBanner");
+  if (stolenSrc) {
+    stolenEl.classList.remove("hidden");
+    const dis = (stolenSrc.stolen_oep_disasm || []).join(" ; ");
+    stolenEl.innerHTML = `
+      <span><b>Stolen OEP Prologue (${stolenSrc.stolen_oep_len} B)</b> &middot; stub @ ${hex32(stolenSrc.stolen_stub_rva)} &rarr; resume @ ${hex32(stolenSrc.stolen_resume_rva)}</span>
+      <span class="dim">bytes: ${esc(stolenSrc.stolen_oep_bytes_hex || "")} &middot; ${esc(dis)}</span>
+    `;
+  } else {
+    stolenEl.classList.add("hidden");
+    stolenEl.innerHTML = "";
   }
 
   if (rep) {
@@ -685,17 +766,16 @@ function renderSnapshot(s) {
     `).join("");
   } else {
     renderSvgMap(inp.sections, []);
-    $("outSecList").innerHTML = `<div class="empty-msg" style="padding:8px">${inp.already_packed ? "Already packed (KIWIPK01)." : "Click Pack Binary to generate W^X layout."}</div>`;
+    $("outSecList").innerHTML = `<div class="empty-msg" style="padding:8px">${inp.already_packed ? `Already packed (${magicLbl}).` : "Click Pack Binary to generate W^X layout."}</div>`;
   }
 
   const tbSec = $("tbSections");
   tbSec.innerHTML = "";
   if (rep) {
     $("cntSec").textContent = String(rep.sections.length);
-    const algo = rep.compression_level === "hc" ? "LZ4-HC" : "LZ4-Fast";
+    const algo = algoName(rep.compression_level);
     for (const sec of rep.sections) {
       const p = permLabel(sec.win_protect);
-      const method = sec.stored_raw ? "STORED" : (sec.bcj_jcc_filtered ? `${algo}+BCJ+Jcc` : (sec.bcj_filtered ? `${algo}+BCJ` : algo));
       const tr = document.createElement("tr");
       tr.innerHTML = `
         <td class="mono">${esc(sec.name)}</td>
@@ -703,7 +783,7 @@ function renderSnapshot(s) {
         <td class="num dim">${sec.virtual_size} B</td>
         <td class="num">${sec.raw_size} B</td>
         <td class="num c-good">${sec.compressed_size} B</td>
-        <td class="mono ${sec.bcj_filtered ? "c-acc" : "dim"}">${esc(method)}</td>
+        <td>${filterBadge(sec, algo)}</td>
         <td class="num">${sec.ratio_pct.toFixed(1)}%</td>
         <td class="mono" style="color:${permColor(p)}">${p}</td>
         <td class="num dim">${sec.orig_entropy.toFixed(2)} &rarr; ${sec.packed_entropy.toFixed(2)}</td>
@@ -758,10 +838,12 @@ function renderSnapshot(s) {
       const isBest = e.preset === bench.best_preset;
       const score = e.pe_lens_score != null ? `${e.pe_lens_score}/100 ${e.pe_lens_verdict || ""}` : "n/a";
       const extras = [
-        e.bcj_jcc_used ? "BCJ+Jcc" : (e.bcj ? "BCJ" : null),
+        ...(e.codecs || []),
         e.cipher ? e.cipher.toUpperCase() : null,
-        e.wipe_packed ? "wipe" : null,
-        e.verified ? "BLAKE3 OK" : "FAIL",
+        e.chain_keys ? "Chain" : null,
+        e.stolen_oep_len ? `StolenOEP(${e.stolen_oep_len}B)` : null,
+        e.strip_meta ? "Stripped" : null,
+        e.verified ? (e.strip_meta ? "FNV64 OK" : "BLAKE3 OK") : "FAIL",
       ].filter(Boolean).join(" · ");
       const tr = document.createElement("tr");
       tr.innerHTML = `
@@ -778,7 +860,7 @@ function renderSnapshot(s) {
     }
   } else {
     $("cntBench").textContent = "0";
-    tbBench.innerHTML = `<tr><td colspan="8" class="empty-msg">Click Benchmark in the toolbar to compare Fast, HC, HC+BCJ, and HC+BCJ+ARX+Wipe presets.</td></tr>`;
+    tbBench.innerHTML = `<tr><td colspan="8" class="empty-msg">Click 6-Preset Bench in the toolbar to compare fast, hc, max, hc+bcj+delta, max+bcj+delta+arx-cbc, and challenge.</td></tr>`;
   }
 
   const dis = s.stub_disasm || [];
@@ -792,7 +874,7 @@ function renderSnapshot(s) {
       </div>
     `).join("");
   } else {
-    $("stubDisList").innerHTML = `<div class="empty-msg">Pack a binary or load a KIWIPK01 binary to disassemble the x86_64 unpacker stub.</div>`;
+    $("stubDisList").innerHTML = `<div class="empty-msg">Pack a binary or load a KIWIPK01/02 binary to disassemble the x86_64 unpacker stub.</div>`;
   }
 
   const rows = [
@@ -803,26 +885,34 @@ function renderSnapshot(s) {
     ["Original OEP", hex32(inp.entry_point_rva)],
   ];
   if (rep) {
+    rows.push(["Format Magic", rep.magic || "KIWIPK01"]);
     rows.push(["Packed Size", `${rep.packed_size} B (${rep.ratio_pct.toFixed(1)}%)`]);
-    rows.push(["Stub Entry / Size", `${hex32(rep.stub_entry_rva)} (${rep.stub_code_size} B)`]);
+    rows.push(["Stub Entry / Size", `${hex32(rep.stub_entry_rva)} (${rep.stub_code_size} B, seed=0x${(rep.stub_seed || 0).toString(16)})`]);
     rows.push(["Packed BLAKE3", rep.packed_blake3]);
-    rows.push(["Packed SHA-256", rep.packed_sha256]);
-    rows.push(["Stream Cipher", rep.encrypted ? `${(rep.cipher || "arx").toUpperCase()} (${hex64(rep.stream_key)})` : "disabled"]);
+    rows.push(["Stream Cipher", rep.encrypted ? `${(rep.cipher || "arx").toUpperCase()} (${hex64(rep.stream_key)}, chain=${rep.chain_keys})` : "disabled"]);
     rows.push(["Runtime FNV-1a64", rep.runtime_integrity ? hex64(rep.runtime_fnv64) : "disabled"]);
+    if (rep.verify_sections) {
+      rows.push(["Header+Table FNV64", hex64(rep.header_fnv64)]);
+    }
+    rows.push(["Static Metadata", rep.strip_meta ? "STRIPPED (--strip-meta, static unpack disabled)" : "present (lossless static unpack)"]);
+    if (rep.stolen_oep_len > 0) {
+      rows.push(["Stolen OEP", `${rep.stolen_oep_len} B @ ${hex32(rep.stolen_stub_rva)} -> ${hex32(rep.stolen_resume_rva)} (${rep.stolen_oep_bytes_hex || ""})`]);
+    }
     rows.push(["Post-Unpack Wipe", rep.wipe_packed ? "enabled (zeros .kiwipd blobs)" : "disabled"]);
     rows.push(["Image Type", rep.is_dll ? "PE32+ DLL (atomic DllMain once-guard)" : "PE32+ EXE"]);
-    rows.push(["Resources (.kiwipr)", rep.resources_preserved ? `${rep.resource_bytes} B preserved` : "none"]);
-    rows.push(["Static TLS Bridge", rep.static_tls_bridged ? "active (IMAGE_TLS_DIRECTORY64 + relocs)" : "not required"]);
-    rows.push(["Overlay Preserved", rep.overlay_preserved ? `${rep.overlay_bytes} B appended` : "none"]);
+    rows.push(["TLS / Delay / Bound", `tls_bridge=${rep.static_tls_bridged}, tls_cb=${rep.tls_callbacks_count}, delay=${rep.delay_imports_count}, bound_cleared=${rep.bound_imports_cleared}`]);
+    rows.push(["Resources / Overlay", `rsrc=${rep.resource_bytes} B, overlay=${rep.overlay_bytes} B`]);
   } else if (info) {
-    rows.push(["KIWIPK01 Flags", hex32(info.flags) + ` (enc=${info.encrypted}, hc=${info.lz4_hc}, bcj=${info.bcj_enabled})`]);
-    rows.push(["Original BLAKE3", info.orig_blake3]);
+    rows.push(["Header Magic / Flags", `${info.magic} ${hex32(info.flags)} (static_meta=${info.static_meta_present}, chain=${info.chain_keys})`]);
+    rows.push(["Original BLAKE3", info.static_meta_present ? info.orig_blake3 : "(stripped)"]);
   }
   if (unp) {
     rows.push(["Round-Trip Unpack", `VERIFIED (${unp.packed_size} B -> ${unp.restored_size} B, BLAKE3=${unp.blake3})`]);
+  } else if (pv) {
+    rows.push(["Payload Verify", `VERIFIED (${pv.sections_verified} sections, hdr_fnv=${pv.header_fnv64_verified}, sec_fnv=${pv.per_section_fnv64_verified})`]);
   }
   $("metaGrid").innerHTML = rows
-    .map(([k, v]) => `<div class="meta-k">${esc(k)}</div><div class="meta-v ${k === "Round-Trip Unpack" ? "c-good" : ""}">${esc(v)}</div>`)
+    .map(([k, v]) => `<div class="meta-k">${esc(k)}</div><div class="meta-v ${(k === "Round-Trip Unpack" || k === "Payload Verify") ? "c-good" : ""}">${esc(v)}</div>`)
     .join("");
 }
 
@@ -866,11 +956,16 @@ async function runPack() {
   const payload = {
     level: $("optLevel").value,
     bcj: $("optBcj").checked,
-    encrypt: cipher !== "none",
+    delta: $("optDelta").checked,
+    encrypt: cipher !== "none" || $("optChainKeys").checked,
     cipher,
     seed: $("optSeed").value.trim() || null,
+    chain_keys: $("optChainKeys").checked,
+    verify_sections: $("optVerifySections").checked,
     runtime_integrity: $("optRuntimeHash").checked,
     wipe_packed: $("optWipePacked").checked,
+    stolen_oep: $("optStolenOep").checked,
+    strip_meta: $("optStripMeta").checked,
     keep_resources: $("optRsrc").checked,
     preserve_overlay: $("optOverlay").checked,
     verify: $("optVerify").checked,
@@ -884,11 +979,12 @@ async function runPack() {
   if (!res.ok) { setStatus("Pack failed: " + (data.error || res.status)); return; }
   renderSnapshot(data);
   const r = data.pack_report;
-  setStatus(`Packed ${fmtSz(r.original_size)} -> ${fmtSz(r.packed_size)} (${r.ratio_pct.toFixed(1)}%, BCJ=${r.bcj_enabled}, Jcc=${r.bcj_jcc_enabled}, verified=${Boolean(data.unpack_report)})`);
+  const verOk = Boolean(data.unpack_report || data.payload_verify);
+  setStatus(`Packed ${r.magic} ${fmtSz(r.original_size)} -> ${fmtSz(r.packed_size)} (${r.ratio_pct.toFixed(1)}%, BCJ=${r.bcj_enabled}, Delta=${r.delta_enabled}, verified=${verOk})`);
 }
 
 async function runBench() {
-  setStatus("Running 4-preset benchmark matrix...");
+  setStatus("Running 6-preset benchmark matrix...");
   const res = await fetch("/api/bench", {
     method: "POST",
     headers: { "X-Kiwi-Pack-Token": CSRF }
@@ -908,7 +1004,7 @@ async function runUnpack() {
     headers: { "X-Kiwi-Pack-Token": CSRF }
   });
   const data = await res.json();
-  if (!res.ok) { setStatus("Unpack failed: " + (data.error || res.status)); return; }
+  if (!res.ok) { setStatus("Unpack notice: " + (data.error || res.status)); return; }
   renderSnapshot(data);
   setStatus("Lossless unpack verified (BLAKE3 exact match)");
 }
@@ -928,6 +1024,36 @@ async function downloadFile(url, fallback) {
   setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
   setStatus("Saved " + name);
 }
+
+$("btnPresetDefault").onclick = () => {
+  $("optLevel").value = "max";
+  $("optCipher").value = "none";
+  $("optBcj").checked = true;
+  $("optDelta").checked = true;
+  $("optSeed").value = "";
+  $("optChainKeys").checked = false;
+  $("optVerifySections").checked = false;
+  $("optRuntimeHash").checked = true;
+  $("optWipePacked").checked = false;
+  $("optStolenOep").checked = false;
+  $("optStripMeta").checked = false;
+  setStatus("Loaded Lossless Max preset");
+};
+
+$("btnPresetChallenge").onclick = () => {
+  $("optLevel").value = "max";
+  $("optCipher").value = "arx-cbc";
+  $("optBcj").checked = true;
+  $("optDelta").checked = true;
+  $("optSeed").value = "2026";
+  $("optChainKeys").checked = true;
+  $("optVerifySections").checked = true;
+  $("optRuntimeHash").checked = true;
+  $("optWipePacked").checked = true;
+  $("optStolenOep").checked = true;
+  $("optStripMeta").checked = true;
+  setStatus("Loaded Challenge Mode preset (ARX-CBC + Chain-Keys + Stolen OEP + Strip-Meta)");
+};
 
 document.querySelectorAll("#mainTabs .tab").forEach((b) => {
   b.onclick = () => switchTab(b.dataset.tab);

@@ -128,6 +128,15 @@ impl X64Asm {
         }
     }
 
+    pub fn emit_bytes(&mut self, bytes: &[u8]) {
+        self.code.extend_from_slice(bytes);
+    }
+
+    pub fn jmp_rel32_raw(&mut self, rel: i32) {
+        self.code.push(0xE9);
+        self.code.extend_from_slice(&rel.to_le_bytes());
+    }
+
     pub fn push(&mut self, reg: Reg) {
         self.emit_rex(false, false, false, reg.hi());
         self.code.push(0x50 | reg.low());
@@ -314,6 +323,18 @@ impl X64Asm {
         self.emit_modrm_mem(src.low(), base, 0);
     }
 
+    pub fn add_rm64(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.emit_rex(true, dst.hi(), false, base.hi());
+        self.code.push(0x03);
+        self.emit_modrm_mem(dst.low(), base, disp);
+    }
+
+    pub fn xor_rm64(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.emit_rex(true, dst.hi(), false, base.hi());
+        self.code.push(0x33);
+        self.emit_modrm_mem(dst.low(), base, disp);
+    }
+
     pub fn sub_rr64(&mut self, dst: Reg, src: Reg) {
         self.emit_rex(true, src.hi(), false, dst.hi());
         self.code.push(0x29);
@@ -421,6 +442,13 @@ impl X64Asm {
         self.emit_rex(true, false, false, dst.hi());
         self.code.push(0xC1);
         self.emit_modrm_reg(5, dst);
+        self.code.push(imm);
+    }
+
+    pub fn ror_ri64(&mut self, dst: Reg, imm: u8) {
+        self.emit_rex(true, false, false, dst.hi());
+        self.code.push(0xC1);
+        self.emit_modrm_reg(1, dst);
         self.code.push(imm);
     }
 

@@ -1,5 +1,20 @@
 # Changelog
 
+## v2.0.0
+
+- Added dynamic-programming optimal-parse LZ4 (`--level max` / `CompressionLevel::Max`) with a 16-bit hash chain, staying wire-compatible with the existing x86_64 stub decoder while trimming an extra 13 KB off `kiwi-pack.exe` compared to LZ4-HC.
+- Added adaptive stride-4 and stride-8 word-delta pre-filters (`src/bcj.rs`, `SEC_FLAG_DELTA4` / `SEC_FLAG_DELTA8`, enabled by default with `--no-delta`) for non-executable sections like `.pdata` and `.rdata`, with matching 32-bit and 64-bit accumulator unfilter loops in the `.kiwip1` stub.
+- Added a parameterized per-build ARX-CBC stream cipher (`--cipher arx-cbc` / `StreamCipher::ArxCbc`) using seed-derived odd multipliers, Weyl step, bit rotations (`ror`), and ciphertext feedback, plus section-chained FNV-1a64 keying (`--chain-keys`) so any 1-byte tamper avalanches across all subsequent sections.
+- Added `KIWIPK02` format support and educational reverse-engineering challenge mode (`--challenge` / `PackOptions::challenge_mode`):
+  - `--strip-meta` drops lossless static recovery blobs (`orig_hdr_comp`, `ext_meta`, original raw offsets/sizes) and clears `FLAG_STATIC_META`, causing `kiwi-pack unpack` to refuse static recovery.
+  - `--stolen-oep` uses `pe-lens`'s x86_64 decoder (plus base-relocation range checks) to relocate up to 8 position-independent, non-branch OEP prologue instructions (up to 32 bytes) into the `.kiwip1` stub tail, fills the original OEP bytes with `0xCC`, and resumes via a live hash-derived `jmp r11` under `FLAG_HASH_OEP` (falling back to ASLR-invariant `jmp rel32` when `r11` is referenced or hash-OEP is disabled).
+  - `--seed <u64>` drives `StubRegAlloc` to permute the stub's callee-saved register roles, scratch registers, prologue/epilogue save order, stack slot offsets, and post-unpack phase ordering across builds, while synthesizing `arx-cbc` parameters (`weyl`, `mul1`, `mul2`, `fb_mul`) at runtime from `HDR_STUB_SEED` rather than emitting raw 64-bit immediates.
+  - `--verify-sections` hashes each unpacked section individually and checks a contiguous FNV-1a64 digest over the `KIWIPK02` header and section table before unpacking (`0xC0000022` on EXEs, `FALSE` on DLLs).
+  - Under `--challenge`, enabled hash-derived OEP masking (`FLAG_HASH_OEP`, decoding `orig_oep_rva` from live cumulative FNV-1a64), a 2 KiB post-unpack OEP window ARX-CBC transform (`FLAG_POST_XFORM`) keyed by non-OEP section hashes right before relocations/`VirtualProtect`, and a seed-shuffled rolled-state control-flow flattening dispatcher (`cff_dispatch`) with decoy tamper states for post-unpack stub phases.
+- Hardened PE32+ compatibility for delay-imports, bound-imports, and static TLS callbacks (including callback-only TLS directories with no raw template range and writable delay-IAT fallback when stripping `GUARD_CF`).
+- Added `kiwi-pack batch <dir> --out-dir <dir> [--preset ...] [--recursive] [--json]` for directory-scale packing and verification, and expanded `kiwi-pack bench` to a 6-preset matrix (`fast`, `hc`, `max`, `hc+bcj+delta`, `max+bcj+delta+arx-cbc`, `challenge`).
+- Updated the local desktop workbench UI and standalone HTML report with v2.0 options, a Challenge Mode quick preset, per-section filter badges (`BCJ+Jcc`, `Delta4`, `Delta8`, `Stored`), stolen-OEP byte/disassembly previews, and 6-preset benchmarks.
+
 ## v1.3.0
 
 - Added PE32+ DLL packing (`IMAGE_FILE_DLL` / `FLAG_IS_DLL`): preserves `(hinstDLL, fdwReason, lpvReserved)` across stub execution, guards unpacking with an atomic `lock cmpxchg` once-flag in `.kiwipd` so `DLL_THREAD_ATTACH` and `DLL_PROCESS_DETACH` forward straight to `DllMain`, supports zero-OEP export DLLs, and returns `FALSE` cleanly from `DllMain` on tamper or unpack failure instead of terminating the host process.

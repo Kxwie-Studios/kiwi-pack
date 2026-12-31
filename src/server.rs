@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::process::Command;
@@ -19,12 +19,13 @@ use crate::bench::{bench_pe, BenchReport};
 use crate::diff::{diff_pe_bytes, PeDiffReport};
 use crate::html_report::render_pack_report_html;
 use crate::packer::{
-    disassemble_packed_stub, inspect_packed, pack_pe, unpack_pe, verify_packed, StubDisasmLine,
+    disassemble_packed_stub, inspect_packed, pack_pe, unpack_pe, verify_packed,
+    verify_payload_integrity, StubDisasmLine,
 };
 use crate::pe::{ParsedPe64, IMAGE_FILE_DLL};
 use crate::{
     blake3_hex, sha256_hex, shannon_entropy, CompressionLevel, PackInfo, PackOptions, PackReport,
-    StreamCipher, UnpackReport,
+    PayloadVerifyReport, StreamCipher, UnpackReport,
 };
 
 const UI_TEMPLATE: &str = include_str!("ui_template.html");
@@ -67,6 +68,7 @@ struct WorkbenchSnapshot {
     diff: Option<PeDiffReport>,
     bench: Option<BenchReport>,
     unpack_report: Option<UnpackReport>,
+    payload_verify: Option<PayloadVerifyReport>,
     stub_disasm: Vec<StubDisasmLine>,
     has_packed_bytes: bool,
     has_restored_bytes: bool,
@@ -84,6 +86,7 @@ struct ServerState {
     diff: Option<PeDiffReport>,
     bench: Option<BenchReport>,
     unpack_report: Option<UnpackReport>,
+    payload_verify: Option<PayloadVerifyReport>,
     stub_disasm: Vec<StubDisasmLine>,
 }
 
@@ -96,6 +99,7 @@ impl ServerState {
             diff: self.diff.clone(),
             bench: self.bench.clone(),
             unpack_report: self.unpack_report.clone(),
+            payload_verify: self.payload_verify.clone(),
             stub_disasm: self.stub_disasm.clone(),
             has_packed_bytes: self.packed_bytes.is_some(),
             has_restored_bytes: self.restored_bytes.is_some(),
@@ -163,6 +167,7 @@ impl ServerState {
         self.diff = None;
         self.bench = None;
         self.unpack_report = None;
+        self.payload_verify = None;
         self.restored_bytes = None;
 
         if already_packed {
@@ -399,6 +404,7 @@ fn handle_client(
             let _ = stream.write_all(resp.as_bytes());
             let _ = stream.write_all(html.as_bytes());
             let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Write);
         }
         ("GET", "/api/state") => {
             let snap = state.lock().map(|s| s.snapshot()).ok();
@@ -472,42 +478,43 @@ fn handle_client(
             }
         }
         ("POST", "/api/pack") => {
-            #[derive(serde::Deserialize)]
+            #[derive(Default, serde::Deserialize)]
             struct PackReq {
                 level: Option<String>,
                 bcj: Option<bool>,
+                delta: Option<bool>,
                 encrypt: Option<bool>,
                 cipher: Option<String>,
                 seed: Option<String>,
+                chain_keys: Option<bool>,
+                verify_sections: Option<bool>,
                 runtime_integrity: Option<bool>,
                 wipe_packed: Option<bool>,
+                stolen_oep: Option<bool>,
+                strip_meta: Option<bool>,
                 keep_resources: Option<bool>,
                 preserve_overlay: Option<bool>,
                 verify: Option<bool>,
             }
-            let req = serde_json::from_slice::<PackReq>(&body_buf).unwrap_or(PackReq {
-                level: None,
-                bcj: None,
-                encrypt: None,
-                cipher: None,
-                seed: None,
-                runtime_integrity: None,
-                wipe_packed: None,
-                keep_resources: None,
-                preserve_overlay: None,
-                verify: None,
-            });
+            let req = serde_json::from_slice::<PackReq>(&body_buf).unwrap_or_default();
             let level = match req.level.as_deref() {
                 Some("fast") => CompressionLevel::Fast,
+                Some("max") => CompressionLevel::Max,
                 _ => CompressionLevel::Hc,
             };
-            let (encrypt, cipher) = match req.cipher.as_deref() {
+            let (mut encrypt, cipher) = match req.cipher.as_deref() {
+                Some("arx-cbc") => (true, StreamCipher::ArxCbc),
                 Some("arx") => (true, StreamCipher::Arx),
                 Some("lcg") => (true, StreamCipher::Lcg),
                 Some("none") => (false, StreamCipher::Arx),
                 _ => (req.encrypt.unwrap_or(false), StreamCipher::Arx),
             };
+            let chain_keys = req.chain_keys.unwrap_or(false);
+            if chain_keys {
+                encrypt = true;
+            }
             let seed = req.seed.as_deref().and_then(parse_seed);
+            let strip_meta = req.strip_meta.unwrap_or(false);
             let opts = PackOptions {
                 encrypt,
                 cipher,
@@ -515,10 +522,15 @@ fn handle_client(
                 allow_expansion: true,
                 level,
                 bcj: req.bcj.unwrap_or(true),
+                delta: req.delta.unwrap_or(true),
                 keep_resources: req.keep_resources.unwrap_or(true),
                 preserve_overlay: req.preserve_overlay.unwrap_or(true),
                 runtime_integrity: req.runtime_integrity.unwrap_or(true),
                 wipe_packed: req.wipe_packed.unwrap_or(false),
+                chain_keys,
+                strip_meta,
+                stolen_oep: req.stolen_oep.unwrap_or(false),
+                verify_sections: req.verify_sections.unwrap_or(false),
             };
             let verify_after = req.verify.unwrap_or(true);
 
@@ -533,10 +545,17 @@ fn handle_client(
                     let info = inspect_packed(&packed).ok();
                     let diff = diff_pe_bytes(&input_bytes, &packed).ok();
                     let disasm = disassemble_packed_stub(&packed, 256).unwrap_or_default();
-                    let verify_rep = if verify_after {
-                        verify_packed(&packed).ok()
+                    let (verify_rep, payload_rep) = if verify_after {
+                        if opts.strip_meta {
+                            (None, verify_payload_integrity(&packed).ok())
+                        } else {
+                            (
+                                verify_packed(&packed).ok(),
+                                verify_payload_integrity(&packed).ok(),
+                            )
+                        }
                     } else {
-                        None
+                        (None, None)
                     };
                     let snap = if let Ok(mut st) = state.lock() {
                         st.packed_bytes = Some(packed);
@@ -545,6 +564,7 @@ fn handle_client(
                         st.diff = diff;
                         st.stub_disasm = disasm;
                         st.unpack_report = verify_rep;
+                        st.payload_verify = payload_rep;
                         st.snapshot()
                     } else {
                         write_json_error(&mut stream, 500, "State lock error");
@@ -653,6 +673,7 @@ fn handle_client(
                 let _ = stream.write_all(header.as_bytes());
                 let _ = stream.write_all(html.as_bytes());
                 let _ = stream.flush();
+                let _ = stream.shutdown(Shutdown::Write);
             } else {
                 write_json_error(
                     &mut stream,
@@ -737,6 +758,7 @@ fn write_attachment(stream: &mut TcpStream, filename: &str, bytes: &[u8]) {
     let _ = stream.write_all(header.as_bytes());
     let _ = stream.write_all(bytes);
     let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Write);
 }
 
 fn write_response(stream: &mut TcpStream, status: u16, reason: &str, ctype: &str, body: &[u8]) {
@@ -747,6 +769,7 @@ fn write_response(stream: &mut TcpStream, status: u16, reason: &str, ctype: &str
     let _ = stream.write_all(header.as_bytes());
     let _ = stream.write_all(body);
     let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Write);
 }
 
 fn write_json_error(stream: &mut TcpStream, status: u16, msg: &str) {

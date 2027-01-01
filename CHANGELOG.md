@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.1.0
+
+- Added adaptive x86_64 RIP-relative BCJ pre-filter (`SEC_FLAG_BCJ_RIP` / `FLAG_BCJ_RIP`, `bcj_x64_rip_encode` / `bcj_x64_rip_decode`) transforming `E8`/`E9` branches, `0F 80..8F` near Jcc, `FF 15`/`FF 25` IAT calls/jumps, and `48/4C 8B/8D [rip+disp32]` data loads into section-absolute offsets, with a matching in-place x86_64 decoder in `.kiwip1`.
+- Upgraded `--stolen-oep` prologue relocation to handle up to 8 instructions (48 bytes) including RIP-relative `call rel32` (`E8`) and RIP-relative ModRM instructions (`lea`, `mov`, `movzx`/`movsx`, `cmp`, `test`, `add`/`sub`/`xor`, `call [rip+disp32]`), rebasing every `disp32` to the stub tail VA (`stolen_oep_relocated_fixups`) and automatically selecting register-free `jmp rel32` tail resumption when stolen code contains a `call`.
+- Updated `pe-lens` dependency to `v2.6.0` (`iced-x86` disassembly engine).
+
 ## v2.0.0
 
 - Added dynamic-programming optimal-parse LZ4 (`--level max` / `CompressionLevel::Max`) with a 16-bit hash chain, staying wire-compatible with the existing x86_64 stub decoder while trimming an extra 13 KB off `kiwi-pack.exe` compared to LZ4-HC.

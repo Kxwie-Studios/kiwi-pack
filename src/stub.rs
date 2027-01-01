@@ -6,7 +6,8 @@ use crate::x64_asm::{Label, Reg, Reg::*, X64Asm};
 use crate::{
     FLAG_ARX_CBC, FLAG_ARX_STREAM, FLAG_CHAIN_KEYS, FLAG_ENCRYPTED, FLAG_HASH_OEP, FLAG_IS_DLL,
     FLAG_POST_XFORM, FLAG_RUNTIME_HASH, FLAG_VERIFY_SECTIONS, FLAG_WIPE_PACKED, SEC_FLAG_BCJ,
-    SEC_FLAG_BCJ_JCC, SEC_FLAG_DELTA4, SEC_FLAG_DELTA8, SEC_FLAG_STORED, SEC_PROT_MASK,
+    SEC_FLAG_BCJ_JCC, SEC_FLAG_BCJ_RIP, SEC_FLAG_DELTA4, SEC_FLAG_DELTA8, SEC_FLAG_STORED,
+    SEC_PROT_MASK,
 };
 
 pub const HDR_FLAGS: i32 = 8;
@@ -167,6 +168,14 @@ impl StubRegAlloc {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RipFixup {
+    pub offset_in_stolen: usize,
+    pub disp_offset: usize,
+    pub orig_target_rva: u32,
+    pub insn_len: u8,
+}
+
 pub struct StubBuildConfig<'a> {
     pub stub_section_rva: u32,
     pub stub_entry_rva: u32,
@@ -176,6 +185,7 @@ pub struct StubBuildConfig<'a> {
     pub arx_cbc_params: Option<ArxCbcParams>,
     pub alloc: StubRegAlloc,
     pub stolen_oep_bytes: &'a [u8],
+    pub stolen_rip_fixups: &'a [RipFixup],
 }
 
 pub fn build_x64_unpacker_stub(
@@ -191,6 +201,7 @@ pub fn build_x64_unpacker_stub(
         arx_cbc_params: None,
         alloc: StubRegAlloc::default(),
         stolen_oep_bytes: &[],
+        stolen_rip_fixups: &[],
     };
     let (code, _) = build_x64_unpacker_stub_ex(&cfg)?;
     Ok(code)
@@ -677,6 +688,7 @@ pub fn build_x64_unpacker_stub_hardened(
     let sec_filter = a.new_label();
     let sec_bcj = a.new_label();
     let sec_bcj_jcc = a.new_label();
+    let sec_bcj_rip = a.new_label();
     let sec_delta4 = a.new_label();
     let sec_delta8 = a.new_label();
     let bcj_loop = a.new_label();
@@ -684,6 +696,13 @@ pub fn build_x64_unpacker_stub_hardened(
     let bcj_jcc_loop = a.new_label();
     let bcj_jcc_chk = a.new_label();
     let bcj_jcc_step1 = a.new_label();
+    let bcj_rip_loop = a.new_label();
+    let bcj_rip_chk_0f = a.new_label();
+    let bcj_rip_chk_ff = a.new_label();
+    let bcj_rip_ff_hit = a.new_label();
+    let bcj_rip_chk_rex = a.new_label();
+    let bcj_rip_rex_op_ok = a.new_label();
+    let bcj_rip_step1 = a.new_label();
     let delta4_loop = a.new_label();
     let delta8_loop = a.new_label();
     let sec_hash = a.new_label();
@@ -930,6 +949,8 @@ pub fn build_x64_unpacker_stub_hardened(
     a.jmp(lz_loop);
 
     a.bind(sec_filter);
+    a.test_m32_i32(alloc.r_desc, DESC_WIN_PROT, SEC_FLAG_BCJ_RIP);
+    a.jne(sec_bcj_rip);
     a.test_m32_i32(alloc.r_desc, DESC_WIN_PROT, SEC_FLAG_BCJ_JCC);
     a.jne(sec_bcj_jcc);
     a.test_m32_i32(alloc.r_desc, DESC_WIN_PROT, SEC_FLAG_BCJ);
@@ -939,6 +960,87 @@ pub fn build_x64_unpacker_stub_hardened(
     a.test_m32_i32(alloc.r_desc, DESC_WIN_PROT, SEC_FLAG_DELTA8);
     a.jne(sec_delta8);
     a.jmp(sec_hash);
+
+    a.bind(sec_bcj_rip);
+    a.mov_rm64(Rdi, Rsp, alloc.slot_sec_start);
+    a.mov_rm64(alloc.t1, Rsp, alloc.slot_sec_end);
+    a.sub_rr64(alloc.t1, Rdi);
+    a.cmp_ri64(alloc.t1, 5);
+    a.jb(sec_hash);
+    a.mov_rr64(alloc.t2, alloc.t1);
+    a.sub_ri64(alloc.t2, 4);
+    a.mov_rr64(alloc.t3, alloc.t1);
+    a.sub_ri64(alloc.t3, 5);
+    a.xor_rr32(Rcx, Rcx);
+
+    a.bind(bcj_rip_loop);
+    a.cmp_rr64(Rcx, alloc.t2);
+    a.jae(sec_hash);
+    a.movzx_r32_m8_sib(Rax, Rdi, Rcx);
+    a.mov_rr32(Rdx, Rax);
+    a.and_ri32(Rdx, 0xFE);
+    a.cmp_ri32(Rdx, 0xE8);
+    a.jne(bcj_rip_chk_0f);
+    a.lea_mem32(Rdx, Rcx, 5);
+    a.sub_mr32_sib_disp8(Rdi, Rcx, 1, Rdx);
+    a.add_ri64(Rcx, 5);
+    a.jmp(bcj_rip_loop);
+
+    a.bind(bcj_rip_chk_0f);
+    a.cmp_ri32(Rax, 0x0F);
+    a.jne(bcj_rip_chk_ff);
+    a.cmp_rr64(Rcx, alloc.t3);
+    a.jae(bcj_rip_step1);
+    a.movzx_r32_m8_sib_disp8(Rax, Rdi, Rcx, 1);
+    a.and_ri32(Rax, 0xF0);
+    a.cmp_ri32(Rax, 0x80);
+    a.jne(bcj_rip_step1);
+    a.lea_mem32(Rdx, Rcx, 6);
+    a.sub_mr32_sib_disp8(Rdi, Rcx, 2, Rdx);
+    a.add_ri64(Rcx, 6);
+    a.jmp(bcj_rip_loop);
+
+    a.bind(bcj_rip_chk_ff);
+    a.cmp_ri32(Rax, 0xFF);
+    a.jne(bcj_rip_chk_rex);
+    a.cmp_rr64(Rcx, alloc.t3);
+    a.jae(bcj_rip_step1);
+    a.movzx_r32_m8_sib_disp8(Rax, Rdi, Rcx, 1);
+    a.cmp_ri32(Rax, 0x15);
+    a.je(bcj_rip_ff_hit);
+    a.cmp_ri32(Rax, 0x25);
+    a.jne(bcj_rip_step1);
+    a.bind(bcj_rip_ff_hit);
+    a.lea_mem32(Rdx, Rcx, 6);
+    a.sub_mr32_sib_disp8(Rdi, Rcx, 2, Rdx);
+    a.add_ri64(Rcx, 6);
+    a.jmp(bcj_rip_loop);
+
+    a.bind(bcj_rip_chk_rex);
+    a.and_ri32(Rax, 0xFB);
+    a.cmp_ri32(Rax, 0x48);
+    a.jne(bcj_rip_step1);
+    a.lea_mem(Rdx, Rcx, 7);
+    a.cmp_rr64(Rdx, alloc.t1);
+    a.ja(bcj_rip_step1);
+    a.movzx_r32_m8_sib_disp8(Rax, Rdi, Rcx, 1);
+    a.cmp_ri32(Rax, 0x8B);
+    a.je(bcj_rip_rex_op_ok);
+    a.cmp_ri32(Rax, 0x8D);
+    a.jne(bcj_rip_step1);
+    a.bind(bcj_rip_rex_op_ok);
+    a.movzx_r32_m8_sib_disp8(Rax, Rdi, Rcx, 2);
+    a.and_ri32(Rax, 0xC7);
+    a.cmp_ri32(Rax, 0x05);
+    a.jne(bcj_rip_step1);
+    a.lea_mem32(Rdx, Rcx, 7);
+    a.sub_mr32_sib_disp8(Rdi, Rcx, 3, Rdx);
+    a.add_ri64(Rcx, 7);
+    a.jmp(bcj_rip_loop);
+
+    a.bind(bcj_rip_step1);
+    a.inc64(Rcx);
+    a.jmp(bcj_rip_loop);
 
     a.bind(sec_bcj);
     a.mov_rm64(Rdi, Rsp, alloc.slot_sec_start);
@@ -1369,7 +1471,12 @@ pub fn build_x64_unpacker_stub_hardened(
         a.mov_rm64(R8, Rsp, alloc.slot_saved_r8);
         emit_epilogue_pops(&mut a, &alloc);
         stolen_off = Some(a.pos() as u32);
-        a.emit_bytes(cfg.stolen_oep_bytes);
+        let relocated = relocate_stolen_bytes(
+            cfg.stolen_oep_bytes,
+            cfg.stolen_rip_fixups,
+            cfg.stub_entry_rva.wrapping_add(a.pos() as u32),
+        )?;
+        a.emit_bytes(&relocated);
         a.jmp_r64(R11);
         a.bind(ret_dll_true);
     } else {
@@ -1378,7 +1485,12 @@ pub fn build_x64_unpacker_stub_hardened(
         a.mov_rm64(R8, Rsp, alloc.slot_saved_r8);
         emit_epilogue_pops(&mut a, &alloc);
         stolen_off = Some(a.pos() as u32);
-        a.emit_bytes(cfg.stolen_oep_bytes);
+        let relocated = relocate_stolen_bytes(
+            cfg.stolen_oep_bytes,
+            cfg.stolen_rip_fixups,
+            cfg.stub_entry_rva.wrapping_add(a.pos() as u32),
+        )?;
+        a.emit_bytes(&relocated);
         let next_rva = cfg.stub_entry_rva.wrapping_add((a.pos() + 5) as u32);
         let target_rva = cfg
             .orig_oep_rva
@@ -1417,4 +1529,26 @@ pub fn build_x64_unpacker_stub_hardened(
 
     let code = a.finish()?;
     Ok((code, stolen_off))
+}
+
+fn relocate_stolen_bytes(
+    raw: &[u8],
+    fixups: &[RipFixup],
+    stolen_stub_rva: u32,
+) -> Result<Vec<u8>, String> {
+    let mut out = raw.to_vec();
+    for f in fixups {
+        let pos = f.offset_in_stolen + f.disp_offset;
+        if pos + 4 > out.len() {
+            return Err("Stolen OEP RIP fixup out of bounds".to_string());
+        }
+        let new_next_rva = stolen_stub_rva
+            .wrapping_add(f.offset_in_stolen as u32)
+            .wrapping_add(u32::from(f.insn_len));
+        let rel_i64 = i64::from(f.orig_target_rva) - i64::from(new_next_rva);
+        let rel32 = i32::try_from(rel_i64)
+            .map_err(|_| "Stolen OEP RIP-relative displacement exceeds i32 range".to_string())?;
+        out[pos..pos + 4].copy_from_slice(&rel32.to_le_bytes());
+    }
+    Ok(out)
 }

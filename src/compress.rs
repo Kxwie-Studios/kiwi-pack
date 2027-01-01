@@ -1,6 +1,6 @@
 pub use crate::bcj::{
-    bcj_x64_decode, bcj_x64_encode, bcj_x64_jcc_decode, bcj_x64_jcc_encode, delta4_decode,
-    delta4_encode, delta8_decode, delta8_encode,
+    bcj_x64_decode, bcj_x64_encode, bcj_x64_jcc_decode, bcj_x64_jcc_encode, bcj_x64_rip_decode,
+    bcj_x64_rip_encode, delta4_decode, delta4_encode, delta8_decode, delta8_encode,
 };
 use crate::{CompressionLevel, StreamCipher};
 

@@ -38,12 +38,14 @@ pub const FLAG_STOLEN_OEP: u32 = 1 << 16;
 pub const FLAG_VERIFY_SECTIONS: u32 = 1 << 17;
 pub const FLAG_HASH_OEP: u32 = 1 << 18;
 pub const FLAG_POST_XFORM: u32 = 1 << 19;
+pub const FLAG_BCJ_RIP: u32 = 1 << 20;
 
 pub const SEC_FLAG_STORED: u32 = 0x8000_0000;
 pub const SEC_FLAG_BCJ: u32 = 0x4000_0000;
 pub const SEC_FLAG_BCJ_JCC: u32 = 0x2000_0000;
 pub const SEC_FLAG_DELTA4: u32 = 0x1000_0000;
 pub const SEC_FLAG_DELTA8: u32 = 0x0800_0000;
+pub const SEC_FLAG_BCJ_RIP: u32 = 0x0400_0000;
 pub const SEC_PROT_MASK: u32 = 0x00FF_FFFF;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +143,8 @@ pub struct SectionStat {
     #[serde(default)]
     pub bcj_jcc_filtered: bool,
     #[serde(default)]
+    pub bcj_rip_filtered: bool,
+    #[serde(default)]
     pub delta4_filtered: bool,
     #[serde(default)]
     pub delta8_filtered: bool,
@@ -179,6 +183,8 @@ pub struct PackReport {
     #[serde(default)]
     pub bcj_jcc_enabled: bool,
     #[serde(default)]
+    pub bcj_rip_enabled: bool,
+    #[serde(default)]
     pub delta_enabled: bool,
     #[serde(default)]
     pub delta4_enabled: bool,
@@ -204,6 +210,8 @@ pub struct PackReport {
     pub stolen_oep_bytes_hex: Option<String>,
     #[serde(default)]
     pub stolen_oep_disasm: Vec<String>,
+    #[serde(default)]
+    pub stolen_oep_relocated_fixups: u32,
     #[serde(default)]
     pub runtime_integrity: bool,
     #[serde(default)]
@@ -252,6 +260,8 @@ pub struct PackInfo {
     pub bcj_enabled: bool,
     #[serde(default)]
     pub bcj_jcc_enabled: bool,
+    #[serde(default)]
+    pub bcj_rip_enabled: bool,
     #[serde(default)]
     pub delta_enabled: bool,
     #[serde(default)]
@@ -310,6 +320,8 @@ pub struct PackedSectionRecord {
     pub bcj_filtered: bool,
     #[serde(default)]
     pub bcj_jcc_filtered: bool,
+    #[serde(default)]
+    pub bcj_rip_filtered: bool,
     #[serde(default)]
     pub delta4_filtered: bool,
     #[serde(default)]

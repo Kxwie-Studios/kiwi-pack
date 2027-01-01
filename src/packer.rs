@@ -3,8 +3,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use pe_lens::{analyze_bytes, AnalyzeOptions};
 
 use crate::bcj::{
-    bcj_x64_decode, bcj_x64_encode, bcj_x64_jcc_decode, bcj_x64_jcc_encode, delta4_decode,
-    delta4_encode, delta8_decode, delta8_encode,
+    bcj_x64_decode, bcj_x64_encode, bcj_x64_jcc_decode, bcj_x64_jcc_encode, bcj_x64_rip_decode,
+    bcj_x64_rip_encode, delta4_decode, delta4_encode, delta8_decode, delta8_encode,
 };
 use crate::compress::{
     apply_arx_cbc_encrypt, apply_cipher_decrypt, apply_cipher_encrypt, fnv1a_64_update,
@@ -24,18 +24,19 @@ use crate::pe::{
 };
 use crate::resources::build_preserved_rsrc_section;
 use crate::stub::{
-    build_x64_unpacker_stub_hardened, StubBuildConfig, StubHardeningConfig, StubRegAlloc,
+    build_x64_unpacker_stub_hardened, RipFixup, StubBuildConfig, StubHardeningConfig, StubRegAlloc,
     DESC_SIZE, DESC_SIZE_V2,
 };
 use crate::{
     blake3_hex, hex_encode, sha256_hex, shannon_entropy, CompressionLevel, OutputSectionLayout,
     PackInfo, PackOptions, PackReport, PackedSectionRecord, PayloadVerifyReport, SectionStat,
-    StreamCipher, UnpackReport, FLAG_ARX_CBC, FLAG_ARX_STREAM, FLAG_BCJ_JCC, FLAG_BCJ_X64,
-    FLAG_CHAIN_KEYS, FLAG_DELTA_FILTER, FLAG_ENCRYPTED, FLAG_HASH_OEP, FLAG_HAS_EXT_META,
-    FLAG_IS_DLL, FLAG_KEEP_RESOURCES, FLAG_LZ4_HC, FLAG_LZ4_MAX, FLAG_OVERLAY_APPENDED,
-    FLAG_POST_XFORM, FLAG_RUNTIME_HASH, FLAG_STATIC_META, FLAG_STOLEN_OEP, FLAG_VERIFY_SECTIONS,
-    FLAG_WIPE_PACKED, PACK_MAGIC, PACK_MAGIC_V2, SEC_FLAG_BCJ, SEC_FLAG_BCJ_JCC, SEC_FLAG_DELTA4,
-    SEC_FLAG_DELTA8, SEC_FLAG_STORED, SEC_PROT_MASK,
+    StreamCipher, UnpackReport, FLAG_ARX_CBC, FLAG_ARX_STREAM, FLAG_BCJ_JCC, FLAG_BCJ_RIP,
+    FLAG_BCJ_X64, FLAG_CHAIN_KEYS, FLAG_DELTA_FILTER, FLAG_ENCRYPTED, FLAG_HASH_OEP,
+    FLAG_HAS_EXT_META, FLAG_IS_DLL, FLAG_KEEP_RESOURCES, FLAG_LZ4_HC, FLAG_LZ4_MAX,
+    FLAG_OVERLAY_APPENDED, FLAG_POST_XFORM, FLAG_RUNTIME_HASH, FLAG_STATIC_META, FLAG_STOLEN_OEP,
+    FLAG_VERIFY_SECTIONS, FLAG_WIPE_PACKED, PACK_MAGIC, PACK_MAGIC_V2, SEC_FLAG_BCJ,
+    SEC_FLAG_BCJ_JCC, SEC_FLAG_BCJ_RIP, SEC_FLAG_DELTA4, SEC_FLAG_DELTA8, SEC_FLAG_STORED,
+    SEC_PROT_MASK,
 };
 
 const PACK_HEADER_SIZE_V1: usize = 160;
@@ -349,11 +350,102 @@ fn is_safe_relocatable_insn(
     true
 }
 
+fn try_relocatable_rip_fixup(
+    insn: &pe_lens::disasm::DisasmInsn,
+    raw: &[u8],
+    insn_rva: u32,
+    offset_in_stolen: usize,
+    image_size: u32,
+    reloc_ranges: &[(u32, u32)],
+) -> Option<RipFixup> {
+    if raw.len() < 5
+        || raw.len() > 15
+        || insn.mnemonic == "db"
+        || overlaps_reloc(
+            insn_rva,
+            insn_rva.saturating_add(raw.len() as u32),
+            reloc_ranges,
+        )
+    {
+        return None;
+    }
+    let mnem = insn.mnemonic.to_ascii_lowercase();
+    if mnem.starts_with('j') || mnem.starts_with("loop") {
+        return None;
+    }
+    if raw[0] == 0xE8 && raw.len() == 5 {
+        let disp = i32::from_le_bytes([raw[1], raw[2], raw[3], raw[4]]);
+        let target = (i64::from(insn_rva) + 5 + i64::from(disp)) as u32;
+        if target >= 0x1000 && target < image_size {
+            return Some(RipFixup {
+                offset_in_stolen,
+                disp_offset: 1,
+                orig_target_rva: target,
+                insn_len: 5,
+            });
+        }
+        return None;
+    }
+    let mut i = 0usize;
+    while i < raw.len() && i < 4 {
+        match raw[i] {
+            0x66 | 0x67 | 0xF0 | 0xF2 | 0xF3 | 0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 => i += 1,
+            _ => break,
+        }
+    }
+    if i < raw.len() && (0x40..=0x4F).contains(&raw[i]) {
+        i += 1;
+    }
+    let &op = raw.get(i)?;
+    let modrm_pos = if op == 0x0F {
+        let &op2 = raw.get(i + 1)?;
+        if matches!(op2, 0xB6 | 0xB7 | 0xBE | 0xBF) {
+            i + 2
+        } else {
+            return None;
+        }
+    } else if matches!(
+        op,
+        0x03 | 0x2B | 0x33 | 0x39 | 0x3B | 0x63 | 0x85 | 0x88 | 0x89 | 0x8A | 0x8B | 0x8D | 0xFF
+    ) {
+        i + 1
+    } else {
+        return None;
+    };
+    let &modrm = raw.get(modrm_pos)?;
+    if op == 0xFF && ((modrm >> 3) & 7) != 2 {
+        return None;
+    }
+    if (modrm & 0xC7) != 0x05 || modrm_pos + 5 != raw.len() {
+        return None;
+    }
+    let disp_offset = modrm_pos + 1;
+    let disp = i32::from_le_bytes([
+        raw[disp_offset],
+        raw[disp_offset + 1],
+        raw[disp_offset + 2],
+        raw[disp_offset + 3],
+    ]);
+    let target = (i64::from(insn_rva) + raw.len() as i64 + i64::from(disp)) as u32;
+    if target >= 0x1000 && target < image_size {
+        Some(RipFixup {
+            offset_in_stolen,
+            disp_offset,
+            orig_target_rva: target,
+            insn_len: raw.len() as u8,
+        })
+    } else {
+        None
+    }
+}
+
 struct StolenOepPlan {
     section_idx: usize,
     offset_in_sec: usize,
     bytes: Vec<u8>,
     disasm: Vec<String>,
+    fixups: Vec<RipFixup>,
+    has_call: bool,
 }
 
 fn extract_stolen_oep_prologue(pe: &ParsedPe64, input: &[u8]) -> Option<StolenOepPlan> {
@@ -384,7 +476,7 @@ fn extract_stolen_oep_prologue(pe: &ParsedPe64, input: &[u8]) -> Option<StolenOe
     if off_in_sec >= runtime_copy_len {
         return None;
     }
-    let avail = (runtime_copy_len - off_in_sec).min(48);
+    let avail = (runtime_copy_len - off_in_sec).min(64);
     if avail == 0 {
         return None;
     }
@@ -394,23 +486,38 @@ fn extract_stolen_oep_prologue(pe: &ParsedPe64, input: &[u8]) -> Option<StolenOe
 
     let mut pos = 0usize;
     let mut disasm = Vec::new();
+    let mut fixups = Vec::new();
+    let mut has_call = false;
     for (count, insn) in decoded.iter().enumerate() {
-        if count >= 8 || pos >= 32 {
+        if count >= 8 || pos >= 48 {
             break;
         }
         let insn_len = insn.bytes_hex.len() / 2;
         if insn_len == 0 || pos + insn_len > oep_slice.len() {
             break;
         }
-        if pos > 0 && pos + insn_len > 32 {
+        if pos > 0 && pos + insn_len > 48 {
             break;
         }
-        if insn_len > 16 {
+        if insn_len > 15 {
             break;
         }
         let raw_insn = &oep_slice[pos..pos + insn_len];
         let insn_rva = oep_rva.saturating_add(pos as u32);
-        if !is_safe_relocatable_insn(insn, raw_insn, insn_rva, &reloc_ranges) {
+        if is_safe_relocatable_insn(insn, raw_insn, insn_rva, &reloc_ranges) {
+        } else if let Some(fx) = try_relocatable_rip_fixup(
+            insn,
+            raw_insn,
+            insn_rva,
+            pos,
+            pe.size_of_image,
+            &reloc_ranges,
+        ) {
+            if insn.mnemonic.eq_ignore_ascii_case("call") {
+                has_call = true;
+            }
+            fixups.push(fx);
+        } else {
             break;
         }
         let text = if insn.operands.is_empty() {
@@ -431,6 +538,8 @@ fn extract_stolen_oep_prologue(pe: &ParsedPe64, input: &[u8]) -> Option<StolenOe
         offset_in_sec: off_in_sec,
         bytes: oep_slice[..pos].to_vec(),
         disasm,
+        fixups,
+        has_call,
     })
 }
 
@@ -508,6 +617,7 @@ struct PreparedBlob {
     stored_raw: bool,
     bcj_filtered: bool,
     bcj_jcc_filtered: bool,
+    bcj_rip_filtered: bool,
     delta4_filtered: bool,
     delta8_filtered: bool,
     sec_fnv64: u64,
@@ -665,6 +775,7 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
     let mut comp_blobs: Vec<PreparedBlob> = Vec::with_capacity(parsed.sections.len());
     let mut any_bcj = false;
     let mut any_bcj_jcc = false;
+    let mut any_bcj_rip = false;
     let mut any_delta4 = false;
     let mut any_delta8 = false;
     let mut runtime_fnv64 = FNV64_OFFSET;
@@ -735,10 +846,11 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
             stored_raw,
             bcj_filtered,
             bcj_jcc_filtered,
+            bcj_rip_filtered,
             delta4_filtered,
             delta8_filtered,
         ) = if slice.is_empty() {
-            (Vec::new(), false, false, false, false, false)
+            (Vec::new(), false, false, false, false, false, false)
         } else {
             let plain_comp = lz4_compress_block_with_level(slice, opts.level);
             let is_exec = (sec.characteristics & IMAGE_SCN_MEM_EXECUTE) != 0;
@@ -752,14 +864,22 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
                 bcj_x64_jcc_encode(&mut filt_jcc);
                 let comp_jcc = lz4_compress_block_with_level(&filt_jcc, opts.level);
 
-                let (best, used_bcj, used_jcc) =
-                    if comp_jcc.len() < comp_e8.len() && comp_jcc.len() < plain_comp.len() {
-                        (comp_jcc, true, true)
-                    } else if comp_e8.len() < plain_comp.len() {
-                        (comp_e8, true, false)
-                    } else {
-                        (plain_comp, false, false)
-                    };
+                let mut filt_rip = slice.to_vec();
+                bcj_x64_rip_encode(&mut filt_rip);
+                let comp_rip = lz4_compress_block_with_level(&filt_rip, opts.level);
+
+                let (best, used_bcj, used_jcc, used_rip) = if comp_rip.len() < comp_jcc.len()
+                    && comp_rip.len() < comp_e8.len()
+                    && comp_rip.len() < plain_comp.len()
+                {
+                    (comp_rip, true, true, true)
+                } else if comp_jcc.len() < comp_e8.len() && comp_jcc.len() < plain_comp.len() {
+                    (comp_jcc, true, true, false)
+                } else if comp_e8.len() < plain_comp.len() {
+                    (comp_e8, true, false, false)
+                } else {
+                    (plain_comp, false, false, false)
+                };
 
                 if best.len() < slice.len() {
                     if used_bcj {
@@ -768,9 +888,12 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
                     if used_jcc {
                         any_bcj_jcc = true;
                     }
-                    (best, false, used_bcj, used_jcc, false, false)
+                    if used_rip {
+                        any_bcj_rip = true;
+                    }
+                    (best, false, used_bcj, used_jcc, used_rip, false, false)
                 } else {
-                    (slice.to_vec(), true, false, false, false, false)
+                    (slice.to_vec(), true, false, false, false, false, false)
                 }
             } else if opts.delta && !is_exec && slice.len() >= 64 {
                 let mut filt_d4 = slice.to_vec();
@@ -797,14 +920,14 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
                     if used_d8 {
                         any_delta8 = true;
                     }
-                    (best, false, false, false, used_d4, used_d8)
+                    (best, false, false, false, false, used_d4, used_d8)
                 } else {
-                    (slice.to_vec(), true, false, false, false, false)
+                    (slice.to_vec(), true, false, false, false, false, false)
                 }
             } else if plain_comp.len() < slice.len() {
-                (plain_comp, false, false, false, false, false)
+                (plain_comp, false, false, false, false, false, false)
             } else {
-                (slice.to_vec(), true, false, false, false, false)
+                (slice.to_vec(), true, false, false, false, false, false)
             }
         };
 
@@ -845,6 +968,7 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
             stored_raw,
             bcj_filtered,
             bcj_jcc_filtered,
+            bcj_rip_filtered,
             delta4_filtered,
             delta8_filtered,
             sec_fnv64,
@@ -861,6 +985,7 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
             stored_raw,
             bcj_filtered,
             bcj_jcc_filtered,
+            bcj_rip_filtered,
             delta4_filtered,
             delta8_filtered,
             sec_fnv64,
@@ -870,6 +995,7 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
     let any_delta = any_delta4 || any_delta8;
     let use_v2 = opts.level == CompressionLevel::Max
         || any_delta
+        || any_bcj_rip
         || (effective_encrypt && opts.cipher == StreamCipher::ArxCbc)
         || opts.chain_keys
         || opts.strip_meta
@@ -971,13 +1097,18 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
         .as_ref()
         .map(|p| p.bytes.as_slice())
         .unwrap_or(&[]);
+    let stolen_fixups = stolen_plan
+        .as_ref()
+        .map(|p| p.fixups.as_slice())
+        .unwrap_or(&[]);
     let hash_oep =
         use_v2 && opts.strip_meta && opts.runtime_integrity && parsed.entry_point_rva != 0;
     let cff_enabled = use_v2 && opts.strip_meta && stub_seed != 0;
     let touches_r11 = stolen_plan.as_ref().is_some_and(|p| {
-        p.disasm
-            .iter()
-            .any(|s| s.to_ascii_lowercase().contains("r11"))
+        p.has_call
+            || p.disasm
+                .iter()
+                .any(|s| s.to_ascii_lowercase().contains("r11"))
     });
     let dynamic_stolen_jump = hash_oep && !stolen_slice.is_empty() && !touches_r11;
     let stub_cfg = StubBuildConfig {
@@ -989,6 +1120,7 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
         arx_cbc_params,
         alloc: StubRegAlloc::from_seed(stub_seed),
         stolen_oep_bytes: stolen_slice,
+        stolen_rip_fixups: stolen_fixups,
     };
     let hardening = StubHardeningConfig {
         stub_seed,
@@ -1153,6 +1285,11 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
             } else {
                 0
             }
+            | if blob.bcj_rip_filtered {
+                SEC_FLAG_BCJ_RIP
+            } else {
+                0
+            }
             | if blob.delta4_filtered {
                 SEC_FLAG_DELTA4
             } else {
@@ -1226,6 +1363,9 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
     }
     if any_bcj_jcc {
         flags |= FLAG_BCJ_JCC;
+    }
+    if any_bcj_rip {
+        flags |= FLAG_BCJ_RIP;
     }
     if any_delta {
         flags |= FLAG_DELTA_FILTER;
@@ -1575,6 +1715,7 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
         compression_level: opts.level,
         bcj_enabled: any_bcj,
         bcj_jcc_enabled: any_bcj_jcc,
+        bcj_rip_enabled: any_bcj_rip,
         delta_enabled: any_delta,
         delta4_enabled: any_delta4,
         delta8_enabled: any_delta8,
@@ -1588,6 +1729,7 @@ pub fn pack_pe(input: &[u8], opts: &PackOptions) -> Result<(Vec<u8>, PackReport)
         stolen_resume_rva,
         stolen_oep_bytes_hex,
         stolen_oep_disasm,
+        stolen_oep_relocated_fixups: stolen_fixups.len() as u32,
         runtime_integrity: opts.runtime_integrity,
         runtime_fnv64: if opts.runtime_integrity {
             runtime_fnv64
@@ -1802,8 +1944,9 @@ fn parse_pack_meta(packed: &[u8]) -> Result<(ParsedPe64, ParsedPackMeta), String
             virtual_size: read_u32_le(packed, d + 16)?,
             win_protect: raw_prot & SEC_PROT_MASK,
             stored_raw: (raw_prot & SEC_FLAG_STORED) != 0,
-            bcj_filtered: (raw_prot & (SEC_FLAG_BCJ | SEC_FLAG_BCJ_JCC)) != 0,
-            bcj_jcc_filtered: (raw_prot & SEC_FLAG_BCJ_JCC) != 0,
+            bcj_filtered: (raw_prot & (SEC_FLAG_BCJ | SEC_FLAG_BCJ_JCC | SEC_FLAG_BCJ_RIP)) != 0,
+            bcj_jcc_filtered: (raw_prot & (SEC_FLAG_BCJ_JCC | SEC_FLAG_BCJ_RIP)) != 0,
+            bcj_rip_filtered: (raw_prot & SEC_FLAG_BCJ_RIP) != 0,
             delta4_filtered: (raw_prot & SEC_FLAG_DELTA4) != 0,
             delta8_filtered: (raw_prot & SEC_FLAG_DELTA8) != 0,
             sec_fnv64,
@@ -1875,7 +2018,7 @@ fn preview_stolen_oep(
     let hex = hex_encode(slice);
     let disasm = pe_lens::disasm::disassemble_entry(
         slice,
-        meta.orig_oep_rva,
+        meta.stolen_stub_rva,
         meta.orig_image_base,
         true,
         12,
@@ -1912,8 +2055,9 @@ pub fn inspect_packed(packed: &[u8]) -> Result<PackInfo, String> {
         cipher,
         lz4_hc: (meta.flags & FLAG_LZ4_HC) != 0,
         lz4_max: (meta.flags & FLAG_LZ4_MAX) != 0,
-        bcj_enabled: (meta.flags & (FLAG_BCJ_X64 | FLAG_BCJ_JCC)) != 0,
-        bcj_jcc_enabled: (meta.flags & FLAG_BCJ_JCC) != 0,
+        bcj_enabled: (meta.flags & (FLAG_BCJ_X64 | FLAG_BCJ_JCC | FLAG_BCJ_RIP)) != 0,
+        bcj_jcc_enabled: (meta.flags & (FLAG_BCJ_JCC | FLAG_BCJ_RIP)) != 0,
+        bcj_rip_enabled: (meta.flags & FLAG_BCJ_RIP) != 0,
         delta_enabled: (meta.flags & FLAG_DELTA_FILTER) != 0,
         chain_keys: (meta.flags & FLAG_CHAIN_KEYS) != 0,
         static_meta_present: (meta.flags & FLAG_STATIC_META) != 0,
@@ -1998,7 +2142,9 @@ fn decode_section_payload(
     } else {
         lz4_decompress_block(&comp, rec.unpacked_size as usize)?
     };
-    if rec.bcj_jcc_filtered {
+    if rec.bcj_rip_filtered {
+        bcj_x64_rip_decode(&mut unpacked);
+    } else if rec.bcj_jcc_filtered {
         bcj_x64_jcc_decode(&mut unpacked);
     } else if rec.bcj_filtered {
         bcj_x64_decode(&mut unpacked);

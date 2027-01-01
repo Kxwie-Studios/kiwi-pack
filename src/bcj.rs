@@ -80,6 +80,76 @@ pub fn bcj_x64_jcc_decode(buf: &mut [u8]) {
     }
 }
 
+pub fn bcj_x64_rip_encode(buf: &mut [u8]) {
+    if buf.len() < 5 {
+        return;
+    }
+    let len = buf.len();
+    let mut i = 0usize;
+    while i + 5 <= len {
+        if (buf[i] & 0xFE) == 0xE8 {
+            let rel = i32::from_le_bytes([buf[i + 1], buf[i + 2], buf[i + 3], buf[i + 4]]);
+            let abs = rel.wrapping_add((i + 5) as i32);
+            buf[i + 1..i + 5].copy_from_slice(&abs.to_le_bytes());
+            i += 5;
+        } else if i + 6 <= len
+            && ((buf[i] == 0x0F && (buf[i + 1] & 0xF0) == 0x80)
+                || (buf[i] == 0xFF && (buf[i + 1] == 0x15 || buf[i + 1] == 0x25)))
+        {
+            let rel = i32::from_le_bytes([buf[i + 2], buf[i + 3], buf[i + 4], buf[i + 5]]);
+            let abs = rel.wrapping_add((i + 6) as i32);
+            buf[i + 2..i + 6].copy_from_slice(&abs.to_le_bytes());
+            i += 6;
+        } else if (buf[i] & 0xFB) == 0x48
+            && i + 7 <= len
+            && (buf[i + 1] == 0x8B || buf[i + 1] == 0x8D)
+            && (buf[i + 2] & 0xC7) == 0x05
+        {
+            let rel = i32::from_le_bytes([buf[i + 3], buf[i + 4], buf[i + 5], buf[i + 6]]);
+            let abs = rel.wrapping_add((i + 7) as i32);
+            buf[i + 3..i + 7].copy_from_slice(&abs.to_le_bytes());
+            i += 7;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+pub fn bcj_x64_rip_decode(buf: &mut [u8]) {
+    if buf.len() < 5 {
+        return;
+    }
+    let len = buf.len();
+    let mut i = 0usize;
+    while i + 5 <= len {
+        if (buf[i] & 0xFE) == 0xE8 {
+            let abs = i32::from_le_bytes([buf[i + 1], buf[i + 2], buf[i + 3], buf[i + 4]]);
+            let rel = abs.wrapping_sub((i + 5) as i32);
+            buf[i + 1..i + 5].copy_from_slice(&rel.to_le_bytes());
+            i += 5;
+        } else if i + 6 <= len
+            && ((buf[i] == 0x0F && (buf[i + 1] & 0xF0) == 0x80)
+                || (buf[i] == 0xFF && (buf[i + 1] == 0x15 || buf[i + 1] == 0x25)))
+        {
+            let abs = i32::from_le_bytes([buf[i + 2], buf[i + 3], buf[i + 4], buf[i + 5]]);
+            let rel = abs.wrapping_sub((i + 6) as i32);
+            buf[i + 2..i + 6].copy_from_slice(&rel.to_le_bytes());
+            i += 6;
+        } else if (buf[i] & 0xFB) == 0x48
+            && i + 7 <= len
+            && (buf[i + 1] == 0x8B || buf[i + 1] == 0x8D)
+            && (buf[i + 2] & 0xC7) == 0x05
+        {
+            let abs = i32::from_le_bytes([buf[i + 3], buf[i + 4], buf[i + 5], buf[i + 6]]);
+            let rel = abs.wrapping_sub((i + 7) as i32);
+            buf[i + 3..i + 7].copy_from_slice(&rel.to_le_bytes());
+            i += 7;
+        } else {
+            i += 1;
+        }
+    }
+}
+
 pub fn delta4_encode(buf: &mut [u8]) {
     let count = buf.len() / 4;
     if count < 2 {

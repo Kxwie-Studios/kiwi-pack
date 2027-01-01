@@ -170,6 +170,8 @@ pub fn summarize_codecs(report: &PackReport) -> Vec<String> {
         }
         if sec.stored_raw {
             push_unique("Stored");
+        } else if sec.bcj_rip_filtered {
+            push_unique("BCJ+RIP");
         } else if sec.bcj_jcc_filtered {
             push_unique("BCJ+Jcc");
         } else if sec.bcj_filtered {

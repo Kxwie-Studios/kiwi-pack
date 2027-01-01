@@ -241,7 +241,7 @@ fn lz4_malformed_inputs_reject_without_oom() {
 #[test]
 fn stub_machine_code_disassembles_cleanly() {
     let stub = build_x64_unpacker_stub(0x8000, 0x8200).expect("stub assembly should succeed");
-    assert!(stub.len() > 400 && stub.len() < 2048);
+    assert!(stub.len() > 400 && stub.len() < 3072);
     let insns = pe_lens::disasm::disassemble_entry(&stub, 0x8200, 0x1_4000_0000, true, 1024);
     assert!(!insns.is_empty());
     assert!(
@@ -1154,6 +1154,7 @@ fn stub_reg_alloc_and_seed_permutation_produce_distinct_valid_stubs() {
         arx_cbc_params: Some(ArxCbcParams::from_seed(2026)),
         alloc: a1,
         stolen_oep_bytes: &stolen,
+        stolen_rip_fixups: &[],
     })
     .expect("stub 2026 build");
     let (code2, off2) = build_x64_unpacker_stub_ex(&StubBuildConfig {
@@ -1165,6 +1166,7 @@ fn stub_reg_alloc_and_seed_permutation_produce_distinct_valid_stubs() {
         arx_cbc_params: Some(ArxCbcParams::from_seed(2027)),
         alloc: a2,
         stolen_oep_bytes: &stolen,
+        stolen_rip_fixups: &[],
     })
     .expect("stub 2027 build");
 
@@ -1689,4 +1691,70 @@ fn main() {
     );
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v21_bcj_rip_bijective_and_relocated_stolen_oep() {
+    use kiwi_pack::bcj::{bcj_x64_rip_decode, bcj_x64_rip_encode};
+
+    let mut buf = Vec::with_capacity(512);
+    for i in 0..32u32 {
+        let target_iat = 0x2000i32;
+        let cur = buf.len() as i32;
+        buf.extend_from_slice(&[0xFF, 0x15]);
+        buf.extend_from_slice(&(target_iat - (cur + 6)).to_le_bytes());
+
+        let cur2 = buf.len() as i32;
+        buf.extend_from_slice(&[0x48, 0x8D, 0x0D]);
+        buf.extend_from_slice(&(0x3000i32 - (cur2 + 7)).to_le_bytes());
+
+        let cur3 = buf.len() as i32;
+        buf.push(0xE8);
+        buf.extend_from_slice(&(0x1800i32 - (cur3 + 5)).to_le_bytes());
+
+        buf.push((i.wrapping_mul(37) ^ 0xA5) as u8);
+    }
+    let orig = buf.clone();
+    bcj_x64_rip_encode(&mut buf);
+    assert_ne!(buf, orig);
+    bcj_x64_rip_decode(&mut buf);
+    assert_eq!(buf, orig);
+
+    let mut rand_buf = vec![0u8; 4096];
+    let mut s = 0x9E37_79B9_7F4A_7C15u64;
+    for b in &mut rand_buf {
+        s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        *b = (s >> 56) as u8;
+    }
+    let rand_orig = rand_buf.clone();
+    bcj_x64_rip_encode(&mut rand_buf);
+    bcj_x64_rip_decode(&mut rand_buf);
+    assert_eq!(rand_buf, rand_orig);
+
+    let mut synth = build_synthetic_pe64();
+    let text_raw = 0x400usize;
+    let helper_rva = 0x1200u32;
+    let oep_rva = 0x1000u32;
+    let mut prologue = Vec::new();
+    prologue.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
+    prologue.push(0xE8);
+    let call_disp = (helper_rva as i32) - ((oep_rva + 4 + 5) as i32);
+    prologue.extend_from_slice(&call_disp.to_le_bytes());
+    prologue.extend_from_slice(&[0x48, 0x8D, 0x05]);
+    let lea_disp = (0x2000i32) - ((oep_rva + 9 + 7) as i32);
+    prologue.extend_from_slice(&lea_disp.to_le_bytes());
+    prologue.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+    synth[text_raw..text_raw + prologue.len()].copy_from_slice(&prologue);
+    synth[text_raw + 0x200] = 0xC3;
+
+    let (packed, rep) = pack_pe(&synth, &PackOptions::challenge_mode(Some(2121)))
+        .expect("pack synthetic PE with RIP-relative stolen OEP");
+    assert!(
+        rep.stolen_oep_relocated_fixups >= 2,
+        "expected call rel32 + lea [rip+disp32] fixups, got {}",
+        rep.stolen_oep_relocated_fixups
+    );
+    assert!(rep.stolen_oep_len >= 16);
+    let pv = verify_payload_integrity(&packed).expect("verify payload");
+    assert!(pv.integrity_verified);
 }
